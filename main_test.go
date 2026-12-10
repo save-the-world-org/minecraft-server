@@ -105,3 +105,28 @@ func TestUntarRefusesToLeaveItsFolder(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteProps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.properties")
+	if err := writeProps(path); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(path)
+	if !strings.Contains(string(got), "server-ip=\n") || !strings.Contains(string(got), "server-port=25565\n") {
+		t.Fatalf("a new file should listen on every address, port 25565:\n%s", got)
+	}
+	// A world made by an earlier version: loopback only, with a line of the server's own.
+	os.WriteFile(path, []byte("difficulty=hard\nserver-ip=127.0.0.1\nserver-port=25565\n"), 0o644)
+	if err := writeProps(path); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = os.ReadFile(path)
+	if strings.Contains(string(got), "127.0.0.1") {
+		t.Fatalf("server-ip=127.0.0.1 should be gone:\n%s", got)
+	}
+	for _, want := range []string{"difficulty=hard\n", "server-ip=\n", "server-port=25565\n"} {
+		if !strings.Contains(string(got), want) {
+			t.Fatalf("missing %q in:\n%s", want, got)
+		}
+	}
+}

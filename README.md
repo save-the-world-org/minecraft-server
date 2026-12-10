@@ -15,6 +15,9 @@ passes its edge inside a websocket. It is not yet somewhere to play.
   download and the start took, and where the world is kept.
 - **The game port over a websocket** at `/ws`: each binary frame carries the bytes a Minecraft client would
   send over TCP. `tools/mcping` asks a server for its status that way.
+- **The game port itself**, TCP 25565 on every address of the pod, for a zone that claims the port
+  (`ports:` on the zone, with the org's network service on): a Minecraft Java client then joins at the
+  address Infrared gives the port.
 - **A clean stop.** On SIGTERM it tells Paper to stop, which saves the world, and waits up to 25 seconds.
 
 ## What does not, yet

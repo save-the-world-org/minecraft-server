@@ -138,9 +138,9 @@ func run(ctx context.Context, st *status) {
 		return
 	}
 	props := filepath.Join(serverDir, "server.properties")
-	if _, err := os.Stat(props); os.IsNotExist(err) {
-		// The game port answers inside the pod only: players come in over /ws.
-		os.WriteFile(props, []byte("server-ip=127.0.0.1\nserver-port=25565\nmotd=A Minecraft server on Infrared\n"), 0o644)
+	if err := writeProps(props); err != nil {
+		st.set("failed", err.Error())
+		return
 	}
 
 	heap := strconv.Itoa(st.HeapMB) + "M"
@@ -221,6 +221,31 @@ func dataDir(dir string) string {
 	log.Printf("%s cannot be written: using %s, which does not outlive the pod", dir, fallback)
 	os.MkdirAll(fallback, 0o755)
 	return fallback
+}
+
+// writeProps makes server.properties listen on every address of the pod, port
+// 25565, so a zone's port (Infrared's network service) reaches the game as
+// the websocket at /ws does through this process. A new file also gets a
+// message of the day; an existing one keeps every other line, so what a
+// person or the server set stays. Earlier versions wrote server-ip=127.0.0.1,
+// which a world's volume still holds.
+func writeProps(path string) error {
+	old, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return os.WriteFile(path, []byte("server-ip=\nserver-port=25565\nmotd=A Minecraft server on Infrared\n"), 0o644)
+	}
+	if err != nil {
+		return err
+	}
+	var out []string
+	for _, line := range strings.Split(strings.TrimRight(string(old), "\n"), "\n") {
+		if strings.HasPrefix(line, "server-ip=") || strings.HasPrefix(line, "server-port=") {
+			continue
+		}
+		out = append(out, line)
+	}
+	out = append(out, "server-ip=", "server-port=25565")
+	return os.WriteFile(path, []byte(strings.Join(out, "\n")+"\n"), 0o644)
 }
 
 // heapMB is the Java heap for a container memory limit in bytes: 70 percent
