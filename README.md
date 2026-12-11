@@ -18,6 +18,8 @@ passes its edge inside a websocket. It is not yet somewhere to play.
 - **The game port itself**, TCP 25565 on every address of the pod, for a zone that claims the port
   (`ports:` on the zone, with the org's network service on): a Minecraft Java client then joins at the
   address Infrared gives the port.
+- **The server's status over UDP**, Minecraft's query protocol on UDP 25565, for a zone that claims that
+  port as UDP as well.
 - **A clean stop.** On SIGTERM it tells Paper to stop, which saves the world, and waits up to 25 seconds.
 
 ## What does not, yet
