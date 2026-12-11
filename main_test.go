@@ -183,15 +183,15 @@ func TestSetProxyProtocol(t *testing.T) {
 func TestProxyHeader(t *testing.T) {
 	r := httptest.NewRequest("GET", "/ws", nil)
 	r.RemoteAddr = "10.0.0.9:4000"
-	if got := proxyHeader(r); got != "PROXY TCP4 10.0.0.9 127.0.0.1 0 25565\r\n" {
+	if got := proxyHeader(r); got != "PROXY TCP4 10.0.0.9 127.0.0.1 1 25565\r\n" {
 		t.Fatalf("from the connection: %q", got)
 	}
 	r.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.1")
-	if got := proxyHeader(r); got != "PROXY TCP4 203.0.113.7 127.0.0.1 0 25565\r\n" {
+	if got := proxyHeader(r); got != "PROXY TCP4 203.0.113.7 127.0.0.1 1 25565\r\n" {
 		t.Fatalf("from the edge: %q", got)
 	}
 	r.Header.Set("X-Forwarded-For", "2001:db8::1")
-	if got := proxyHeader(r); got != "PROXY TCP6 2001:db8::1 ::1 0 25565\r\n" {
+	if got := proxyHeader(r); got != "PROXY TCP6 2001:db8::1 ::1 1 25565\r\n" {
 		t.Fatalf("an IPv6 player: %q", got)
 	}
 	if got := proxyHeader(nil); got != "PROXY UNKNOWN\r\n" {
