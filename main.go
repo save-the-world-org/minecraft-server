@@ -143,6 +143,10 @@ func run(ctx context.Context, st *status) {
 		st.set("failed", err.Error())
 		return
 	}
+	if err := setProxyProtocol(filepath.Join(serverDir, "config", "paper-global.yml"), proxyProtocol()); err != nil {
+		st.set("failed", err.Error())
+		return
+	}
 
 	heap := strconv.Itoa(st.HeapMB) + "M"
 	cmd := exec.Command(java, "-Xms"+heap, "-Xmx"+heap, "-XX:+UseG1GC", "-Djava.io.tmpdir="+os.TempDir(),
@@ -168,6 +172,11 @@ func run(ctx context.Context, st *status) {
 				st.BootSecs = time.Since(booted).Seconds()
 				st.mu.Unlock()
 				st.set("running", "")
+				// The allow list and the operators, as the environment says.
+				allow, manage := os.LookupEnv("ALLOW_PLAYERS")
+				for _, c := range playerCommands(manage, names(allow), listedNames(filepath.Join(serverDir, "whitelist.json")), names(os.Getenv("OP_PLAYERS"))) {
+					io.WriteString(stdin, c+"\n")
+				}
 			}
 		}
 	}()
@@ -200,12 +209,19 @@ func proxyGame(ws *websocket.Conn) {
 		return
 	}
 	defer game.Close()
+	if proxyProtocol() {
+		io.WriteString(game, proxyHeader(ws.Request()))
+	}
 	go func() {
 		io.Copy(game, ws)
 		game.Close()
 	}()
 	io.Copy(ws, game)
 }
+
+// proxyProtocol says whether the game port expects the PROXY protocol
+// (PROXY_PROTOCOL=true): set it together with the zone's port sending it.
+func proxyProtocol() bool { return os.Getenv("PROXY_PROTOCOL") == "true" }
 
 // dataDir returns dir when it can be written, and a folder under the temporary
 // directory when it cannot, so a missing volume is seen on the status page

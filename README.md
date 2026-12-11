@@ -46,6 +46,9 @@ make verify  # vet and tests
 | `EULA` | none | `true` accepts [Minecraft's End User License Agreement](https://aka.ms/MinecraftEULA). The server does not start without it. |
 | `DATA_DIR` | `/data` | Where the runtime, the server and the world are kept. |
 | `PORT` | `8080` | The status page and the websocket. |
+| `ALLOW_PLAYERS` | not set | Minecraft names, separated by commas: the server's allow list is brought to exactly these on every start. Not set, the allow list is left as it is. Set and empty, nobody is allowed. |
+| `OP_PLAYERS` | none | Minecraft names made operators on every start. Nobody is removed. |
+| `PROXY_PROTOCOL` | `false` | `true` makes the game port read the PROXY protocol, so the server sees each player's own address behind Infrared's network service. Set it together with `proxyProtocol: true` on the zone's TCP port: with one and not the other, nobody can connect. |
 | `MEMORY_LIMIT` | none | The container's memory limit in bytes. The Java heap is 70 percent of it, or 1024 MB when it is not set. |
 
 ## Not affiliated
