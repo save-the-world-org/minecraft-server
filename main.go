@@ -5,17 +5,14 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"fmt"
 	"html/template"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
@@ -34,7 +31,7 @@ const gameAddr = "127.0.0.1:25565"
 type status struct {
 	mu sync.Mutex
 
-	Phase     string    `json:"phase"` // fetching, waiting, starting, running, stopping, stopped, failed
+	Phase     string    `json:"phase"` // fetching, waiting, starting, running, restoring, stopping, stopped, failed
 	Detail    string    `json:"detail,omitempty"`
 	Paper     string    `json:"paper"`
 	Java      string    `json:"java,omitempty"`
@@ -43,6 +40,10 @@ type status struct {
 	Started   time.Time `json:"started"`
 	FetchSecs float64   `json:"fetchSeconds,omitempty"`
 	BootSecs  float64   `json:"bootSeconds,omitempty"`
+
+	// Filled in for the status page and /status.json alone.
+	Admin  bool        `json:"admin"`
+	Backup *backupView `json:"backup,omitempty"`
 }
 
 func (s *status) set(phase, detail string) {
@@ -52,10 +53,31 @@ func (s *status) set(phase, detail string) {
 	log.Printf("phase %s %s", phase, detail)
 }
 
-func (s *status) snapshot() status {
+// setIf moves from one phase to another, and reports false when the phase
+// was not from.
+func (s *status) setIf(from, phase, detail string) bool {
+	s.mu.Lock()
+	ok := s.Phase == from
+	if ok {
+		s.Phase, s.Detail = phase, detail
+	}
+	s.mu.Unlock()
+	if ok {
+		log.Printf("phase %s %s", phase, detail)
+	}
+	return ok
+}
+
+func (s *status) get() (phase, detail string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return status{Phase: s.Phase, Detail: s.Detail, Paper: s.Paper, Java: s.Java, DataDir: s.DataDir,
+	return s.Phase, s.Detail
+}
+
+func (s *status) snapshot() *status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return &status{Phase: s.Phase, Detail: s.Detail, Paper: s.Paper, Java: s.Java, DataDir: s.DataDir,
 		HeapMB: s.HeapMB, Started: s.Started, FetchSecs: s.FetchSecs, BootSecs: s.BootSecs}
 }
 
@@ -64,16 +86,27 @@ func main() {
 	port := envOr("PORT", "8080")
 	st := &status{Paper: paperJar.name, Started: time.Now().UTC(), HeapMB: heapMB(os.Getenv("MEMORY_LIMIT"))}
 	st.DataDir = dataDir(envOr("DATA_DIR", "/data"))
+	s := newServer(st, backupEvery(os.Getenv("BACKUP_EVERY")), backupKeep(os.Getenv("BACKUP_KEEP")))
+	adm := newAdmin(s, os.Getenv("ADMIN_TOKEN"))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { page.Execute(w, st.snapshot()) })
+	view := func() *status {
+		v := st.snapshot()
+		b := s.backups.view()
+		v.Admin, v.Backup = adm.on(), &b
+		return v
+	}
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { page.Execute(w, view()) })
 	mux.HandleFunc("GET /status.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(st.snapshot())
+		json.NewEncoder(w).Encode(view())
 	})
+	// Every /admin route, and 404 for all of them while ADMIN_TOKEN is not set.
+	mux.Handle("/admin", adm)
+	mux.Handle("/admin/", adm)
 	// The game port over a websocket: each binary frame carries the bytes a
 	// Minecraft client would send over TCP. No Origin check, as a game client
 	// is not a browser page of ours.
@@ -88,7 +121,7 @@ func main() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		run(ctx, st)
+		s.run(ctx)
 	}()
 
 	<-ctx.Done()
@@ -96,108 +129,6 @@ func main() {
 	shut, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	srv.Shutdown(shut)
-}
-
-// run fetches what the server needs, starts it, and stops it cleanly when ctx
-// ends. It returns when the server has exited or could not start; the status
-// page keeps serving either way, so the reason can be read.
-func run(ctx context.Context, st *status) {
-	began := time.Now()
-	st.set("fetching", "the Java runtime")
-	runtimeDir := filepath.Join(st.DataDir, "runtime")
-	java, err := ensureJava(runtimeDir)
-	if err != nil {
-		st.set("failed", err.Error())
-		return
-	}
-	st.mu.Lock()
-	st.Java = java
-	st.mu.Unlock()
-	st.set("fetching", paperJar.name)
-	jar := filepath.Join(runtimeDir, paperJar.name)
-	if err := fetch(paperJar, jar); err != nil {
-		st.set("failed", err.Error())
-		return
-	}
-	st.mu.Lock()
-	st.FetchSecs = time.Since(began).Seconds()
-	st.mu.Unlock()
-
-	serverDir := filepath.Join(st.DataDir, "server")
-	if err := os.MkdirAll(serverDir, 0o755); err != nil {
-		st.set("failed", err.Error())
-		return
-	}
-	// Minecraft's End User License Agreement is the operator's to accept:
-	// https://aka.ms/MinecraftEULA. Nothing starts until EULA=true says so.
-	if os.Getenv("EULA") != "true" {
-		st.set("waiting", "set the environment variable EULA=true to accept Minecraft's EULA (https://aka.ms/MinecraftEULA)")
-		return
-	}
-	if err := os.WriteFile(filepath.Join(serverDir, "eula.txt"), []byte("eula=true\n"), 0o644); err != nil {
-		st.set("failed", err.Error())
-		return
-	}
-	props := filepath.Join(serverDir, "server.properties")
-	if err := writeProps(props); err != nil {
-		st.set("failed", err.Error())
-		return
-	}
-	if err := setProxyProtocol(filepath.Join(serverDir, "config", "paper-global.yml"), proxyProtocol()); err != nil {
-		st.set("failed", err.Error())
-		return
-	}
-
-	heap := strconv.Itoa(st.HeapMB) + "M"
-	cmd := exec.Command(java, "-Xms"+heap, "-Xmx"+heap, "-XX:+UseG1GC", "-Djava.io.tmpdir="+os.TempDir(),
-		"-jar", jar, "--nogui")
-	cmd.Dir = serverDir
-	stdin, _ := cmd.StdinPipe()
-	stdout, _ := cmd.StdoutPipe()
-	cmd.Stderr = cmd.Stdout
-	booted := time.Now()
-	st.set("starting", "Paper")
-	if err := cmd.Start(); err != nil {
-		st.set("failed", err.Error())
-		return
-	}
-	go func() {
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 64*1024), 1024*1024)
-		for sc.Scan() {
-			line := sc.Text()
-			fmt.Println(line)
-			if strings.Contains(line, "Done (") && strings.Contains(line, "For help") {
-				st.mu.Lock()
-				st.BootSecs = time.Since(booted).Seconds()
-				st.mu.Unlock()
-				st.set("running", "")
-				// The allow list and the operators, as the environment says.
-				allow, manage := os.LookupEnv("ALLOW_PLAYERS")
-				for _, c := range playerCommands(manage, names(allow), listedNames(filepath.Join(serverDir, "whitelist.json")), names(os.Getenv("OP_PLAYERS"))) {
-					io.WriteString(stdin, c+"\n")
-				}
-			}
-		}
-	}()
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
-
-	select {
-	case err := <-exited:
-		st.set("failed", fmt.Sprintf("the server exited: %v", err))
-	case <-ctx.Done():
-		// Paper saves the world on stop. Kubernetes gives a pod 30 seconds.
-		st.set("stopping", "saving the world")
-		io.WriteString(stdin, "stop\n")
-		select {
-		case <-exited:
-			st.set("stopped", "")
-		case <-time.After(25 * time.Second):
-			cmd.Process.Kill()
-			st.set("stopped", "killed after 25 seconds")
-		}
-	}
 }
 
 // proxyGame carries one websocket's binary frames to the game port and back.
@@ -225,8 +156,12 @@ func proxyProtocol() bool { return os.Getenv("PROXY_PROTOCOL") == "true" }
 
 // dataDir returns dir when it can be written, and a folder under the temporary
 // directory when it cannot, so a missing volume is seen on the status page
-// and not as a crash.
+// and not as a crash. The path is absolute: Paper runs in a folder of its
+// own, where a relative path to the Java runtime would lead nowhere.
 func dataDir(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
 	if err := os.MkdirAll(dir, 0o755); err == nil {
 		probe := filepath.Join(dir, ".write-check")
 		if err := os.WriteFile(probe, nil, 0o644); err == nil {
@@ -302,7 +237,7 @@ h1{font-size:1.4rem;margin:0 0 1.5rem}
 .phase{display:inline-block;padding:.15rem .6rem;border-radius:1rem;background:#243447;font-weight:600}
 .running{background:#1f6f43}.failed{background:#8a2c2c}
 dl{display:grid;grid-template-columns:auto 1fr;gap:.4rem 1.2rem;margin:1.5rem 0}
-dt{color:#9fb0c0}dd{margin:0;overflow-wrap:anywhere}
+dt{color:#9fb0c0}dd{margin:0;overflow-wrap:anywhere}a{color:#8ec5ff}
 </style></head><body><main>
 <h1>Minecraft server</h1>
 <span class="phase {{.Phase}}">{{.Phase}}</span> {{.Detail}}
@@ -313,6 +248,10 @@ dt{color:#9fb0c0}dd{margin:0;overflow-wrap:anywhere}
 {{if .FetchSecs}}<dt>Fetched in</dt><dd>{{printf "%.0f" .FetchSecs}} s</dd>{{end}}
 {{if .BootSecs}}<dt>Started in</dt><dd>{{printf "%.0f" .BootSecs}} s</dd>{{end}}
 <dt>Up since</dt><dd>{{.Started.Format "2006-01-02 15:04 UTC"}}</dd>
+{{with .Backup}}<dt>Newest snapshot</dt><dd>{{if .Newest}}{{.Newest.Format "2006-01-02 15:04 UTC"}}{{else}}none yet{{end}}</dd>
+<dt>Snapshot schedule</dt><dd>{{if .Schedule}}on, every {{.Every}}{{else}}off{{end}}</dd>
+{{if .Note}}<dt>Last snapshot</dt><dd>{{.Note}}</dd>{{end}}{{end}}
+<dt>Admin page</dt><dd>{{if .Admin}}on, at <a href="/admin">/admin</a>{{else}}off. To turn it on, set the secret variable ADMIN_TOKEN to 16 characters or more and restart.{{end}}</dd>
 </dl>
 </main></body></html>
 `))
