@@ -129,7 +129,9 @@ func dirOf(path string) string {
 // proxyHeader is the PROXY protocol line, version 1, that this process sends
 // before a websocket player's bytes when the game port expects it: the
 // player's address as the edge gave it (X-Forwarded-For), or the
-// connection's own. UNKNOWN when neither reads as an address.
+// connection's own. UNKNOWN when neither reads as an address. The source
+// port is 1, never 0: the player's own is not known behind the edge, and
+// Paper's reader refuses a port of 0.
 func proxyHeader(r *http.Request) string {
 	src := ""
 	if r != nil {
@@ -144,8 +146,8 @@ func proxyHeader(r *http.Request) string {
 	case ip == nil:
 		return "PROXY UNKNOWN\r\n"
 	case ip.To4() != nil:
-		return fmt.Sprintf("PROXY TCP4 %s 127.0.0.1 0 25565\r\n", ip.To4())
+		return fmt.Sprintf("PROXY TCP4 %s 127.0.0.1 1 25565\r\n", ip.To4())
 	default:
-		return fmt.Sprintf("PROXY TCP6 %s ::1 0 25565\r\n", ip)
+		return fmt.Sprintf("PROXY TCP6 %s ::1 1 25565\r\n", ip)
 	}
 }
