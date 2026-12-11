@@ -130,3 +130,71 @@ func TestWriteProps(t *testing.T) {
 		}
 	}
 }
+
+func TestNames(t *testing.T) {
+	got := names(" Ada, bob_2 ,ada,bad name,stop\nop x,, ")
+	if strings.Join(got, "|") != "Ada|bob_2" {
+		t.Fatalf("names: %v", got)
+	}
+}
+
+func TestPlayerCommands(t *testing.T) {
+	got := playerCommands(true, []string{"Ada", "Bob"}, []string{"ada", "Eve"}, []string{"Ada"})
+	if strings.Join(got, "|") != "whitelist remove Eve|whitelist add Bob|op Ada" {
+		t.Fatalf("commands: %v", got)
+	}
+	if got := playerCommands(false, nil, []string{"Eve"}, nil); len(got) != 0 {
+		t.Fatalf("ALLOW_PLAYERS unset should leave the list alone: %v", got)
+	}
+	if got := playerCommands(true, nil, []string{"Eve"}, nil); strings.Join(got, "|") != "whitelist remove Eve" {
+		t.Fatalf("set and empty should allow nobody: %v", got)
+	}
+}
+
+func TestSetProxyProtocol(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config", "paper-global.yml")
+	if err := setProxyProtocol(path, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("off, with no file, should write nothing")
+	}
+	if err := setProxyProtocol(path, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "proxies:\n  proxy-protocol: true\n" {
+		t.Fatalf("a new file:\n%s", got)
+	}
+	for in, want := range map[string]string{
+		"a: 1\nproxies:\n  bungee-cord:\n    online-mode: true\n  proxy-protocol: false\n  velocity:\n    enabled: false\nz: 2\n": "a: 1\nproxies:\n  bungee-cord:\n    online-mode: true\n  proxy-protocol: true\n  velocity:\n    enabled: false\nz: 2\n",
+		"a: 1\nproxies:\n  velocity:\n    enabled: false\nz: 2\n":                                                                 "a: 1\nproxies:\n  proxy-protocol: true\n  velocity:\n    enabled: false\nz: 2\n",
+		"a: 1\n": "a: 1\nproxies:\n  proxy-protocol: true\n",
+	} {
+		os.WriteFile(path, []byte(in), 0o644)
+		if err := setProxyProtocol(path, true); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(path); string(got) != want {
+			t.Fatalf("from\n%s\ngot\n%s\nwant\n%s", in, got, want)
+		}
+	}
+}
+
+func TestProxyHeader(t *testing.T) {
+	r := httptest.NewRequest("GET", "/ws", nil)
+	r.RemoteAddr = "10.0.0.9:4000"
+	if got := proxyHeader(r); got != "PROXY TCP4 10.0.0.9 127.0.0.1 0 25565\r\n" {
+		t.Fatalf("from the connection: %q", got)
+	}
+	r.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.1")
+	if got := proxyHeader(r); got != "PROXY TCP4 203.0.113.7 127.0.0.1 0 25565\r\n" {
+		t.Fatalf("from the edge: %q", got)
+	}
+	r.Header.Set("X-Forwarded-For", "2001:db8::1")
+	if got := proxyHeader(r); got != "PROXY TCP6 2001:db8::1 ::1 0 25565\r\n" {
+		t.Fatalf("an IPv6 player: %q", got)
+	}
+	if got := proxyHeader(nil); got != "PROXY UNKNOWN\r\n" {
+		t.Fatalf("no request: %q", got)
+	}
+}
