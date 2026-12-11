@@ -1,0 +1,648 @@
+package main
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	stampLayout   = "20060102T150405Z"
+	beforeRestore = "-before-restore"
+	uploaded      = "-uploaded"
+	maxUpload     = 2 << 30   // 2 GiB
+	minFree       = 200 << 20 // 200 MB, the room a first snapshot wants
+)
+
+// A snapshot's file name: a UTC stamp, and a suffix for the two kinds this
+// process does not take on its schedule. A name from a request is checked
+// against this and then looked for in the backups folder: it is never a path.
+var snapshotName = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z(-before-restore|-uploaded)?\.tar\.gz$`)
+
+// The folders at the top of the server directory that a snapshot leaves out:
+// Paper downloads or writes them again. A .paper-remapped folder is left out
+// wherever it is.
+var notArchived = []string{"logs", "cache", "libraries", "versions"}
+
+func carried(top string) bool { return !slices.Contains(notArchived, top) }
+
+type snapshotInfo struct {
+	Name string    `json:"name"`
+	Time time.Time `json:"time"`
+	Size int64     `json:"size"`
+}
+
+// backups keeps snapshots of the server directory beside it on the volume.
+type backups struct {
+	serverDir string
+	dir       string        // where the snapshots are
+	aside     string        // where a restore sets the current contents aside
+	every     time.Duration // 0: no schedule
+	keep      int
+	now       func() time.Time
+	free      func(dir string) (uint64, error)
+
+	mu sync.Mutex // held for a whole snapshot or restore: one at a time
+
+	state   sync.Mutex
+	busy    string    // what is being done now, for the pages
+	note    string    // how the last snapshot went
+	restore string    // how the last restore went
+	lastTry time.Time // when the schedule last tried
+}
+
+func newBackups(dataDir string, every time.Duration, keep int) *backups {
+	return &backups{
+		serverDir: filepath.Join(dataDir, "server"),
+		dir:       filepath.Join(dataDir, "backups"),
+		aside:     filepath.Join(dataDir, "restore-aside"),
+		every:     every,
+		keep:      keep,
+		now:       time.Now,
+		free:      freeBytes,
+	}
+}
+
+// backupEvery reads BACKUP_EVERY: a Go duration, 6h when unset or unreadable,
+// no schedule for 0 or off.
+func backupEvery(v string) time.Duration {
+	switch v = strings.TrimSpace(v); v {
+	case "":
+		return 6 * time.Hour
+	case "0", "off":
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		log.Printf("BACKUP_EVERY=%q is not a duration such as 6h or 30m: using 6h", v)
+		return 6 * time.Hour
+	}
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// backupKeep reads BACKUP_KEEP: how many snapshots stay, 4 when unset or not a
+// number of 1 or more.
+func backupKeep(v string) int {
+	if v = strings.TrimSpace(v); v == "" {
+		return 4
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		log.Printf("BACKUP_KEEP=%q is not a number of 1 or more: using 4", v)
+		return 4
+	}
+	return n
+}
+
+// freeBytes is the room left on dir's volume for this process.
+func freeBytes(dir string) (uint64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return uint64(st.Bavail) * uint64(st.Bsize), nil
+}
+
+// list returns the snapshots, oldest first.
+func (b *backups) list() []snapshotInfo {
+	entries, _ := os.ReadDir(b.dir)
+	var out []snapshotInfo
+	for _, e := range entries {
+		if e.IsDir() || !snapshotName.MatchString(e.Name()) {
+			continue
+		}
+		at, err := time.Parse(stampLayout, e.Name()[:len(stampLayout)])
+		if err != nil {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, snapshotInfo{Name: e.Name(), Time: at, Size: info.Size()})
+	}
+	slices.SortFunc(out, func(a, c snapshotInfo) int { return strings.Compare(a.Name, c.Name) })
+	return out
+}
+
+// path returns where the snapshot called name is, or false when name is not a
+// snapshot's name or no such snapshot is there.
+func (b *backups) path(name string) (string, bool) {
+	if !snapshotName.MatchString(name) {
+		return "", false
+	}
+	p := filepath.Join(b.dir, name)
+	if info, err := os.Lstat(p); err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	return p, true
+}
+
+// newestTaken is when the newest snapshot of this server was taken: the zero
+// time when there is none. An uploaded one does not count, as its stamp is
+// when it arrived.
+func (b *backups) newestTaken() time.Time {
+	var newest time.Time
+	for _, s := range b.list() {
+		if !strings.Contains(s.Name, uploaded) && s.Time.After(newest) {
+			newest = s.Time
+		}
+	}
+	return newest
+}
+
+// room says whether the volume has space for one more snapshot: twice the
+// newest one's size, or 200 MB when there is none. When it has not, why says
+// so in a sentence.
+func (b *backups) room() (ok bool, why string) {
+	need := uint64(minFree)
+	if all := b.list(); len(all) > 0 {
+		need = 2 * uint64(all[len(all)-1].Size)
+	}
+	free, err := b.free(b.dir)
+	if err != nil {
+		return true, "" // unknown: try, and let the write say so
+	}
+	if free < need {
+		return false, fmt.Sprintf("the volume has %s free and a snapshot wants %s", megabytes(free), megabytes(need))
+	}
+	return true, ""
+}
+
+func megabytes(n uint64) string { return fmt.Sprintf("%.0f MB", float64(n)/(1<<20)) }
+
+// errNoRoom is a snapshot skipped for want of space.
+type errNoRoom string
+
+func (e errNoRoom) Error() string { return string(e) }
+
+// take makes one snapshot of the server directory and then deletes the oldest
+// beyond keep, never the one called protect. The caller holds b.mu. quiesce,
+// when not nil, makes the running server stop writing the world and returns
+// what lets it write again. An errNoRoom means the snapshot was skipped.
+func (b *backups) take(suffix string, quiesce func() (func(), error), protect string) (string, error) {
+	if err := os.MkdirAll(b.dir, 0o755); err != nil {
+		return "", err
+	}
+	if ok, why := b.room(); !ok {
+		return "", errNoRoom(why)
+	}
+	if quiesce != nil {
+		release, err := quiesce()
+		if release != nil {
+			defer release()
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	name := b.freeName(suffix)
+	if err := archive(b.serverDir, filepath.Join(b.dir, name)); err != nil {
+		return "", err
+	}
+	b.prune(name, protect)
+	return name, nil
+}
+
+// freeName is a snapshot name for now that no file has yet.
+func (b *backups) freeName(suffix string) string {
+	at := b.now().UTC()
+	for {
+		name := at.Format(stampLayout) + suffix + ".tar.gz"
+		if _, err := os.Lstat(filepath.Join(b.dir, name)); os.IsNotExist(err) {
+			return name
+		}
+		at = at.Add(time.Second)
+	}
+}
+
+// prune deletes the oldest snapshots beyond keep, sparing the named ones.
+func (b *backups) prune(spare ...string) {
+	all := b.list()
+	over := len(all) - b.keep
+	for _, old := range all {
+		if over <= 0 {
+			break
+		}
+		if slices.Contains(spare, old.Name) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(b.dir, old.Name)); err != nil {
+			log.Printf("backups: %v", err)
+		}
+		over--
+	}
+}
+
+// clean removes what a stopped snapshot or upload left half-written.
+func (b *backups) clean() {
+	parts, _ := filepath.Glob(filepath.Join(b.dir, "*.partial"))
+	for _, p := range parts {
+		os.Remove(p)
+	}
+}
+
+// due says whether the schedule should take a snapshot now: the newest one is
+// older than the interval, or there is none, and the last try is that old too.
+func (b *backups) due(now time.Time) bool {
+	if b.every <= 0 {
+		return false
+	}
+	b.state.Lock()
+	tried := b.lastTry
+	b.state.Unlock()
+	if !tried.IsZero() && now.Sub(tried) < b.every {
+		return false
+	}
+	newest := b.newestTaken()
+	return newest.IsZero() || now.Sub(newest) >= b.every
+}
+
+func (b *backups) setNote(format string, args ...any) {
+	note := b.now().UTC().Format("2006-01-02 15:04 UTC") + ": " + fmt.Sprintf(format, args...)
+	log.Printf("backups: "+format, args...)
+	b.state.Lock()
+	b.note = note
+	b.state.Unlock()
+}
+
+func (b *backups) setRestore(format string, args ...any) {
+	note := b.now().UTC().Format("2006-01-02 15:04 UTC") + ": " + fmt.Sprintf(format, args...)
+	log.Printf("restore: "+format, args...)
+	b.state.Lock()
+	b.restore = note
+	b.state.Unlock()
+}
+
+func (b *backups) setBusy(what string) {
+	b.state.Lock()
+	b.busy = what
+	b.state.Unlock()
+}
+
+// backupView is what the status page and /status.json say about backups.
+type backupView struct {
+	Schedule bool       `json:"schedule"`
+	Every    string     `json:"every,omitempty"`
+	Newest   *time.Time `json:"newest,omitempty"`
+	Note     string     `json:"note,omitempty"`
+}
+
+func (b *backups) view() backupView {
+	v := backupView{Schedule: b.every > 0}
+	if v.Schedule {
+		v.Every = b.every.String()
+	}
+	if at := b.newestTaken(); !at.IsZero() {
+		v.Newest = &at
+	}
+	b.state.Lock()
+	v.Note = b.note
+	b.state.Unlock()
+	return v
+}
+
+// upload keeps body as a snapshot once it reads as one, and returns its name.
+func (b *backups) upload(body io.Reader) (string, error) {
+	if err := os.MkdirAll(b.dir, 0o755); err != nil {
+		return "", err
+	}
+	id := make([]byte, 8)
+	rand.Read(id)
+	part := filepath.Join(b.dir, "upload-"+hex.EncodeToString(id)+".partial")
+	f, err := os.Create(part)
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(part)
+	_, err = io.Copy(f, body)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := verifyArchive(part); err != nil {
+		return "", &badArchive{err}
+	}
+	b.state.Lock()
+	defer b.state.Unlock()
+	name := b.freeName(uploaded)
+	return name, os.Rename(part, filepath.Join(b.dir, name))
+}
+
+// badArchive is a file that does not read as a snapshot.
+type badArchive struct{ err error }
+
+func (e *badArchive) Error() string { return "this does not read as a snapshot: " + e.err.Error() }
+
+// archive writes the server directory src to dest as a .tar.gz, under a
+// .partial name until it is whole.
+func archive(src, dest string) error {
+	part := dest + ".partial"
+	f, err := os.Create(part)
+	if err != nil {
+		return err
+	}
+	err = writeArchive(f, src)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(part)
+		return err
+	}
+	return os.Rename(part, dest)
+}
+
+func writeArchive(w io.Writer, src string) error {
+	gz, _ := gzip.NewWriterLevel(w, gzip.BestSpeed) // region files are compressed already
+	tw := tar.NewWriter(gz)
+	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) && p != src {
+				return nil // gone since the folder was listed
+			}
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil || rel == "." {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if d.Name() == ".paper-remapped" || (!strings.Contains(rel, "/") && !carried(rel)) {
+				return fs.SkipDir
+			}
+			info, err := d.Info()
+			if err != nil {
+				return nil
+			}
+			return tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: rel + "/", Mode: 0o755, ModTime: info.ModTime()})
+		}
+		if !d.Type().IsRegular() {
+			return nil // links and devices are not carried: a restore would refuse them
+		}
+		f, err := os.Open(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		hdr := &tar.Header{Typeflag: tar.TypeReg, Name: rel, Mode: int64(info.Mode().Perm()), Size: info.Size(), ModTime: info.ModTime()}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return err
+		}
+		// A file that grew meanwhile gives the bytes it had; one that shrank
+		// cannot be written as it was.
+		if _, err := io.CopyN(tw, f, info.Size()); err != nil {
+			return fmt.Errorf("%s changed while it was read: %w", rel, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return gz.Close()
+}
+
+// entryPath is where a snapshot's entry goes under the server directory, as a
+// clean relative path with forward slashes: "." for the folder itself. skip
+// is true for an entry that carries nothing. It refuses an absolute path, a
+// path with "..", and everything that is not a plain file or a folder: a
+// symbolic link, a hard link, a device, a pipe.
+func entryPath(hdr *tar.Header) (rel string, skip bool, err error) {
+	switch hdr.Typeflag {
+	case tar.TypeXGlobalHeader:
+		return "", true, nil
+	case tar.TypeReg, tar.TypeDir:
+	case tar.TypeSymlink:
+		return "", false, fmt.Errorf("%q is a symbolic link", hdr.Name)
+	case tar.TypeLink:
+		return "", false, fmt.Errorf("%q is a hard link", hdr.Name)
+	case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
+		return "", false, fmt.Errorf("%q is a device", hdr.Name)
+	default:
+		return "", false, fmt.Errorf("%q is not a file or a folder", hdr.Name)
+	}
+	name := hdr.Name
+	if name == "" || strings.HasPrefix(name, "/") || filepath.IsAbs(name) || strings.ContainsRune(name, 0) {
+		return "", false, fmt.Errorf("%q is not a path inside the server directory", hdr.Name)
+	}
+	if slices.Contains(strings.Split(name, "/"), "..") {
+		return "", false, fmt.Errorf("%q leaves the server directory", hdr.Name)
+	}
+	rel = path.Clean(name)
+	return rel, rel == ".", nil
+}
+
+// eachEntry reads a .tar.gz to its end and calls do for every entry that
+// entryPath lets through.
+func eachEntry(archivePath string, do func(rel string, hdr *tar.Header, body io.Reader) error) (int, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return 0, fmt.Errorf("not gzip: %w", err)
+	}
+	tr := tar.NewReader(gz)
+	n := 0
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return n, nil
+		}
+		if err != nil {
+			return n, fmt.Errorf("not a tar archive: %w", err)
+		}
+		rel, skip, err := entryPath(hdr)
+		if err != nil {
+			return n, err
+		}
+		if skip {
+			continue
+		}
+		if err := do(rel, hdr, tr); err != nil {
+			return n, err
+		}
+		n++
+	}
+}
+
+// verifyArchive reads a whole snapshot without writing anything, and says
+// what is wrong with it.
+func verifyArchive(archivePath string) error {
+	n, err := eachEntry(archivePath, func(rel string, hdr *tar.Header, body io.Reader) error {
+		_, err := io.Copy(io.Discard, body)
+		return err
+	})
+	if err == nil && n == 0 {
+		return errors.New("it is empty")
+	}
+	return err
+}
+
+// extract unpacks a snapshot into dest. Nothing is written through a symbolic
+// link that is already there.
+func extract(archivePath, dest string) error {
+	_, err := eachEntry(archivePath, func(rel string, hdr *tar.Header, body io.Reader) error {
+		if err := noLinks(dest, rel); err != nil {
+			return err
+		}
+		target := filepath.Join(dest, filepath.FromSlash(rel))
+		if hdr.Typeflag == tar.TypeDir {
+			return os.MkdirAll(target, 0o755)
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, hdr.FileInfo().Mode().Perm()|0o600)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(out, body)
+		if cerr := out.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil && !hdr.ModTime.IsZero() {
+			os.Chtimes(target, hdr.ModTime, hdr.ModTime)
+		}
+		return err
+	})
+	return err
+}
+
+// noLinks refuses rel when a part of it that exists under dest is a symbolic
+// link, which could lead a write out of dest.
+func noLinks(dest, rel string) error {
+	cur := dest
+	for _, part := range strings.Split(rel, "/") {
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			return nil // not there yet: nothing below it is either
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%q would be written through a symbolic link", rel)
+		}
+	}
+	return nil
+}
+
+// A restore first moves what a snapshot carries out of the server directory
+// into aside/contents, and writes aside/complete when all of it is there.
+// Until the restore is done, putBack can undo it, also after a restart.
+
+// setAside moves the carried contents of serverDir into aside.
+func setAside(serverDir, aside string) error {
+	contents := filepath.Join(aside, "contents")
+	if err := os.MkdirAll(contents, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(serverDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !carried(e.Name()) {
+			continue
+		}
+		if err := os.Rename(filepath.Join(serverDir, e.Name()), filepath.Join(contents, e.Name())); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(filepath.Join(aside, "complete"), nil, 0o644)
+}
+
+// putBack undoes setAside and whatever was extracted after it: the server
+// directory holds what it held before. It does nothing when aside is not
+// there.
+func putBack(serverDir, aside string) error {
+	contents := filepath.Join(aside, "contents")
+	if _, err := os.Stat(aside); os.IsNotExist(err) {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(aside, "complete")); err == nil {
+		// Everything was set aside, so what is in the server directory now
+		// came from the snapshot.
+		entries, err := os.ReadDir(serverDir)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		for _, e := range entries {
+			if carried(e.Name()) {
+				if err := os.RemoveAll(filepath.Join(serverDir, e.Name())); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := os.MkdirAll(serverDir, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(contents)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, e := range entries {
+		target := filepath.Join(serverDir, e.Name())
+		if err := os.RemoveAll(target); err != nil {
+			return err
+		}
+		if err := os.Rename(filepath.Join(contents, e.Name()), target); err != nil {
+			return err
+		}
+	}
+	return os.RemoveAll(aside)
+}
+
+// restoreInto replaces the carried contents of serverDir with the snapshot's.
+// When the snapshot cannot be extracted, the earlier contents are put back
+// and the error says why.
+func restoreInto(serverDir, aside, archivePath string) error {
+	if err := putBack(serverDir, aside); err != nil { // a restore that never finished
+		return err
+	}
+	err := setAside(serverDir, aside)
+	if err == nil {
+		err = extract(archivePath, serverDir)
+	}
+	if err != nil {
+		if perr := putBack(serverDir, aside); perr != nil {
+			return fmt.Errorf("%w; and the earlier contents could not be put back: %v", err, perr)
+		}
+		return err
+	}
+	return os.RemoveAll(aside)
+}

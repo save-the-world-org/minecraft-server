@@ -198,3 +198,16 @@ func TestProxyHeader(t *testing.T) {
 		t.Fatalf("no request: %q", got)
 	}
 }
+
+func TestDataDirIsAbsolute(t *testing.T) {
+	// Paper runs in a folder of its own, so a relative DATA_DIR, as make run
+	// gives, must not stay relative.
+	t.Chdir(t.TempDir())
+	got := dataDir("./data")
+	if !filepath.IsAbs(got) || filepath.Base(got) != "data" {
+		t.Fatalf("dataDir(./data) = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join("data")); err != nil {
+		t.Fatalf("the folder was not made here: %v", err)
+	}
+}

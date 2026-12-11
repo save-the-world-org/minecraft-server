@@ -1,39 +1,144 @@
 # minecraft-server
 
-A self-hosted Minecraft Java server that runs on [Infrared](https://darkshift.io), from Darkshift. One Go
-program: it fetches a pinned Java runtime and [Paper](https://papermc.io) onto the environment's volume, runs
-the server, and serves a status page on the environment's HTTPS address.
+A self-hosted Minecraft Java server that runs on [Infrared](https://darkshift.io), from Darkshift. It is
+one Go program. It fetches a pinned Java runtime and [Paper](https://papermc.io) onto the environment's
+volume, runs the server, and serves a status page, an admin page and backups on the environment's HTTPS
+address.
 
-This is a first spike. It proves the server runs on Infrared's hosted plane and that the game's traffic
-passes its edge inside a websocket. It is not yet somewhere to play.
+## What it does
 
-## What works
-
-- **The runtime and the server are pinned.** Temurin's Java 25 runtime and Paper 26.3 are downloaded once,
-  each checked against a SHA-256 in `runtime.go`, and kept on the volume. Nothing runs that does not match.
-- **A status page** at `/`, and the same as JSON at `/status.json`: what the server is doing, how long the
-  download and the start took, and where the world is kept.
+- **Players join with the Minecraft Java client.** The environment's zone claims TCP port 25565 through the
+  org's network service, and Infrared gives the port an address. A player types that address into the
+  client. The network service is an add-on of the hosted plane: an org turns it on, and it is paid.
+- **The server's status over UDP.** Minecraft's query protocol answers on UDP 25565 when the zone claims
+  that port as UDP too.
+- **Each player's own address.** With `proxyProtocol: true` on the zone's TCP port and `PROXY_PROTOCOL=true`
+  here, the server sees the address each player connects from. Set both or neither: with one and not the
+  other, nobody can connect.
+- **An admin page** at `/admin`: the allow list, the operators, a one-line console and the backups. A change
+  there needs no restart, so nobody playing is dropped.
+- **Backups.** Snapshots of the world on a schedule, kept on the volume, with download, upload and restore.
+- **A status page** at `/`, and the same as JSON at `/status.json`: what the server is doing, when the newest
+  snapshot was taken, and whether the admin page and the snapshot schedule are on.
 - **The game port over a websocket** at `/ws`: each binary frame carries the bytes a Minecraft client would
   send over TCP. `tools/mcping` asks a server for its status that way.
-- **The game port itself**, TCP 25565 on every address of the pod, for a zone that claims the port
-  (`ports:` on the zone, with the org's network service on): a Minecraft Java client then joins at the
-  address Infrared gives the port.
-- **The server's status over UDP**, Minecraft's query protocol on UDP 25565, for a zone that claims that
-  port as UDP as well.
+- **The runtime and the server are pinned.** Temurin's Java 25 runtime and Paper 26.3 are downloaded once,
+  each checked against a SHA-256 in `runtime.go`, and kept on the volume. Nothing runs that does not match.
 - **A clean stop.** On SIGTERM it tells Paper to stop, which saves the world, and waits up to 25 seconds.
 
-## What does not, yet
+## Run it on Infrared
 
-- **Real Minecraft clients cannot join.** They speak TCP, and an Infrared environment's address is HTTPS.
-  TCP and UDP addresses for an environment are planned in Infrared.
-- **No backups.** Snapshots of the world to a bucket, and a restore on an empty volume, come next.
+1. Make a Product from this repo.
+2. Give its environment a volume at `/data` and 3 GiB of memory.
+3. Set the variable `EULA=true`. That accepts
+   [Minecraft's End User License Agreement](https://aka.ms/MinecraftEULA), so read it first.
+4. Set `ADMIN_TOKEN` and mark it secret. Use 16 characters or more that nobody can guess, for example the
+   output of `openssl rand -hex 24`.
+5. Turn on the network service for your org.
+6. Claim TCP port 25565 on the environment's zone (`ports:` on the zone). Infrared gives the port an address.
+7. Open `/admin` on the environment's HTTPS address and sign in with the token.
+8. Allow your friends by their Minecraft names. On a new world the allow list is on, so only the players
+   you allow can join. The admin page warns you when it is off.
+9. Give them the address of the port. They add it as a server in the Minecraft Java client.
+
+Leave `ALLOW_PLAYERS` unset and keep the allow list on the admin page. A name allowed there stays allowed
+across restarts, because Paper keeps the list on the volume.
+
+## The admin page
+
+The admin page is off until `ADMIN_TOKEN` is set to 16 characters or more. While it is off, every `/admin`
+address answers 404 and the status page says how to turn it on.
+
+Sign in at `/admin` with the token. A script sends the token as a header instead:
+
+```sh
+curl -H "Authorization: Bearer <token>" https://<address>/admin/players.json
+```
+
+After five wrong tokens in a row, from anyone, no token is taken for a minute.
+
+- **Allowed players and operators.** Type a Minecraft name and press the button. The server looks the name
+  up with Mojang, so a name nobody holds is refused. Its answer shows in the log lines on the page.
+- **Console.** Send one command to the server, such as `list` or `say hello`. `stop` is refused: the platform
+  restarts the server, so restart the environment there.
+- **Log.** The newest 200 lines of the server's log.
+- **Backups.** See below.
+
+The server takes commands only while its phase is `running`. Otherwise the answer is 409 and a sentence
+that says why.
+
+When `ALLOW_PLAYERS` is set, the allow list is brought back to that setting on every start. A change made on
+the admin page then lasts only until the next start, and the page says so.
+
+| Route | What it does |
+|---|---|
+| `GET /admin` | The page, or the sign-in form. |
+| `POST /admin/login` | Sign in. Form field `token`. |
+| `POST /admin/logout` | Sign out. |
+| `GET /admin/players.json` | The allow list, the operators, the phase and the log lines. |
+| `POST /admin/players/allow` | Allow a player. Form field `name`. |
+| `POST /admin/players/remove` | Remove a player from the allow list. Form field `name`. |
+| `POST /admin/players/op` | Make a player an operator. Form field `name`. |
+| `POST /admin/players/deop` | Make a player no longer an operator. Form field `name`. |
+| `POST /admin/command` | Send one console command. Form field `command`, at most 256 characters. |
+| `GET /admin/backups.json` | The snapshots, the schedule, and how the last snapshot and restore went. |
+| `POST /admin/backups/now` | Take a snapshot now. |
+| `GET /admin/backups/<name>` | Download a snapshot. |
+| `POST /admin/backups` | Upload a snapshot. The body is the `.tar.gz` file, at most 2 GiB. |
+| `POST /admin/backups/<name>/delete` | Delete a snapshot. |
+| `POST /admin/backups/<name>/restore` | Restore a snapshot. |
+
+A POST answers JSON when the request has `Accept: application/json`, and otherwise sends the browser back to
+the page.
+
+## Backups and restore
+
+A snapshot is a `.tar.gz` of the server's folder: the world, the allow list, the operators, the ban lists,
+`server.properties`, `config/` and `plugins/`. It leaves out what Paper downloads or writes again: `logs/`,
+`cache/`, `libraries/` and `versions/`. Snapshots are kept in `backups/` on the volume and named by the time
+they were taken, in UTC, such as `20261211T140500Z.tar.gz`.
+
+**Snapshots live on the same volume as the world.** They protect against a bad edit or griefing. They do not
+protect against losing the volume. To keep a copy elsewhere, download one:
+
+```sh
+curl -H "Authorization: Bearer <token>" -o world.tar.gz \
+  https://<address>/admin/backups/20261211T140500Z.tar.gz
+```
+
+- **The schedule.** While the server runs, a snapshot is taken every `BACKUP_EVERY`, 6 hours unless you set
+  it. `BACKUP_EVERY=off` turns the schedule off. A new server takes its first snapshot soon after it starts.
+- **How many are kept.** After each snapshot the oldest are deleted, so that `BACKUP_KEEP` stay, 4 unless you
+  set it.
+- **Free space.** A snapshot is skipped when the volume has less free space than twice the newest snapshot's
+  size, or less than 200 MB when there is no snapshot yet. The status page and the admin page say so.
+- **While the server runs.** The server is told to write the whole world to disk and to pause saving. The
+  snapshot is taken, and saving is turned on again. Players keep playing.
+- **Restore.** Press **Restore** beside a snapshot. The server stops, which drops everyone playing. A snapshot
+  of the current state is taken first and named with `-before-restore`. Then the snapshot you chose replaces
+  the server's folder and the server starts again. The status page shows the phase `restoring` meanwhile. If
+  the snapshot cannot be put in place, the earlier contents are put back and the server starts on them.
+- **Upload.** A snapshot you downloaded can be uploaded again, here or to another server. It is kept only if
+  it reads as a snapshot. One with links, devices or paths outside the server's folder is refused.
+
+To restore on an empty volume: start the server on the new volume, upload a snapshot, and restore it.
+
+```sh
+curl -H "Authorization: Bearer <token>" -H "Accept: application/json" \
+  --data-binary @world.tar.gz https://<address>/admin/backups
+curl -H "Authorization: Bearer <token>" -H "Accept: application/json" \
+  -X POST https://<address>/admin/backups/<name the upload answered>/restore
+```
+
+## What does not exist yet
+
+- **Backups are not copied off the volume by themselves.** Download a snapshot to keep a copy elsewhere.
+- **A large snapshot cannot be uploaded through the HTTPS address.** Infrared's edge takes request bodies up
+  to about 100 MB. Downloads have no such limit.
 - **No map and no play in the browser.**
+- **It is tested with a headless client, and not yet with the official Minecraft client.**
 
-## Run it
-
-On Infrared, give the environment a volume at `/data`, 3 GiB of memory, and the variable `EULA=true`.
-
-Here:
+## Run it here
 
 ```sh
 make run     # the world goes under ./data
@@ -41,12 +146,21 @@ make ping    # asks the server for its status through the websocket
 make verify  # vet and tests
 ```
 
+`make run` accepts Minecraft's EULA for you, so read it first. To try the admin page, set `ADMIN_TOKEN`
+before `make run`. The sign-in cookie is marked Secure, and a browser that does not treat `localhost` as
+secure will not keep it. The bearer header works everywhere.
+
+## Variables
+
 | Variable | Default | What it is |
 |---|---|---|
 | `EULA` | none | `true` accepts [Minecraft's End User License Agreement](https://aka.ms/MinecraftEULA). The server does not start without it. |
-| `DATA_DIR` | `/data` | Where the runtime, the server and the world are kept. |
-| `PORT` | `8080` | The status page and the websocket. |
-| `ALLOW_PLAYERS` | not set | Minecraft names, separated by commas: the server's allow list is brought to exactly these on every start. Not set, the allow list is left as it is. Set and empty, nobody is allowed. |
+| `ADMIN_TOKEN` | none | The secret that opens the admin page, 16 characters or more. Not set, or shorter, the admin page is off. Mark it secret. |
+| `BACKUP_EVERY` | `6h` | How often a snapshot is taken while the server runs, as a duration such as `30m` or `12h`. `0` or `off` turns the schedule off. |
+| `BACKUP_KEEP` | `4` | How many snapshots are kept. The oldest beyond that are deleted after each new one. |
+| `DATA_DIR` | `/data` | Where the runtime, the server, the world and the snapshots are kept. |
+| `PORT` | `8080` | The status page, the admin page and the websocket. |
+| `ALLOW_PLAYERS` | not set | Minecraft names, separated by commas: the server's allow list is brought to exactly these on every start. Not set, the allow list is left as it is, which is what the admin page needs. Set and empty, nobody is allowed. |
 | `OP_PLAYERS` | none | Minecraft names made operators on every start. Nobody is removed. |
 | `PROXY_PROTOCOL` | `false` | `true` makes the game port read the PROXY protocol, so the server sees each player's own address behind Infrared's network service. Set it together with `proxyProtocol: true` on the zone's TCP port: with one and not the other, nobody can connect. |
 | `MEMORY_LIMIT` | none | The container's memory limit in bytes. The Java heap is 70 percent of it, or 1024 MB when it is not set. |
