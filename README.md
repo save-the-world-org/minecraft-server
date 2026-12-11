@@ -39,7 +39,10 @@ address.
 7. Open `/admin` on the environment's HTTPS address and sign in with the token.
 8. Allow your friends by their Minecraft names. On a new world the allow list is on, so only the players
    you allow can join. The admin page warns you when it is off.
-9. Give them the address of the port. They add it as a server in the Minecraft Java client.
+9. Give them the address of the port. They add it as a server in the Minecraft Java client. Where the
+   install names an org's entry, as the hosted plane does, give them the name Infrared shows above the
+   address, such as `net.<your org's label>.<the install's domain>`: it stays the same when the address
+   changes, and 25565 is the port the client assumes.
 
 Leave `ALLOW_PLAYERS` unset and keep the allow list on the admin page. A name allowed there stays allowed
 across restarts, because Paper keeps the list on the volume.
