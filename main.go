@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -223,28 +224,33 @@ func dataDir(dir string) string {
 	return fallback
 }
 
+// ownProps are the lines of server.properties this process sets on every start.
+var ownProps = []string{"server-ip=", "server-port=25565", "enable-query=true", "query.port=25565"}
+
 // writeProps makes server.properties listen on every address of the pod, port
 // 25565, so a zone's port (Infrared's network service) reaches the game as
 // the websocket at /ws does through this process. A new file also gets a
 // message of the day; an existing one keeps every other line, so what a
 // person or the server set stays. Earlier versions wrote server-ip=127.0.0.1,
-// which a world's volume still holds.
+// which a world's volume still holds. It also turns on Minecraft's query
+// protocol, the server's status over UDP, on the same port number, for a
+// zone that claims the port as UDP too.
 func writeProps(path string) error {
 	old, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return os.WriteFile(path, []byte("server-ip=\nserver-port=25565\nmotd=A Minecraft server on Infrared\n"), 0o644)
+		return os.WriteFile(path, []byte(strings.Join(ownProps, "\n")+"\nmotd=A Minecraft server on Infrared\n"), 0o644)
 	}
 	if err != nil {
 		return err
 	}
 	var out []string
 	for _, line := range strings.Split(strings.TrimRight(string(old), "\n"), "\n") {
-		if strings.HasPrefix(line, "server-ip=") || strings.HasPrefix(line, "server-port=") {
+		if key, _, ok := strings.Cut(line, "="); ok && slices.ContainsFunc(ownProps, func(p string) bool { return strings.HasPrefix(p, key+"=") }) {
 			continue
 		}
 		out = append(out, line)
 	}
-	out = append(out, "server-ip=", "server-port=25565")
+	out = append(out, ownProps...)
 	return os.WriteFile(path, []byte(strings.Join(out, "\n")+"\n"), 0o644)
 }
 
