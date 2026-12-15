@@ -37,8 +37,11 @@ var snapshotName = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}Z(-before-restore|-uplo
 
 // The folders at the top of the server directory that a snapshot leaves out:
 // Paper downloads or writes them again. A .paper-remapped folder is left out
-// wherever it is.
-var notArchived = []string{"logs", "cache", "libraries", "versions"}
+// wherever it is. bluemap is BlueMap 5.31's data folder: the rendered map
+// (bluemap/web/maps), its web app and the client file it downloads from
+// Mojang, all of which it makes again. Its settings are in plugins/BlueMap,
+// which a snapshot carries.
+var notArchived = []string{"logs", "cache", "libraries", "versions", "bluemap"}
 
 func carried(top string) bool { return !slices.Contains(notArchived, top) }
 

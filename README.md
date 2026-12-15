@@ -19,11 +19,16 @@ address.
   there needs no restart, so nobody playing is dropped.
 - **Backups.** Snapshots of the world on a schedule, kept on the volume, with download, upload and restore.
 - **A status page** at `/`, and the same as JSON at `/status.json`: what the server is doing, when the newest
-  snapshot was taken, and whether the admin page and the snapshot schedule are on.
+  snapshot was taken, and whether the admin page, the map and the snapshot schedule are on.
+- **A 3D map in the browser** at `/map/`, when `WEB_MAP=true`. See [Web map](#web-map).
+- **It starts the server again after a crash.** When the server exits by itself, it is started again after
+  a few seconds: at most 5 starts in 10 minutes, each after a longer wait. Then the phase is `failed` and
+  says that it gave up and why. The status page says how often the server was restarted and since when.
 - **The game port over a websocket** at `/ws`: each binary frame carries the bytes a Minecraft client would
   send over TCP. `tools/mcping` asks a server for its status that way.
 - **The runtime and the server are pinned.** Temurin's Java 25 runtime and Paper 26.3 are downloaded once,
   each checked against a SHA-256 in `runtime.go`, and kept on the volume. Nothing runs that does not match.
+  The map's plugin is pinned the same way.
 - **A clean stop.** On SIGTERM it tells Paper to stop, which saves the world, and waits up to 25 seconds.
 
 ## Run it on Infrared
@@ -98,7 +103,8 @@ the page.
 
 A snapshot is a `.tar.gz` of the server's folder: the world, the allow list, the operators, the ban lists,
 `server.properties`, `config/` and `plugins/`. It leaves out what Paper downloads or writes again: `logs/`,
-`cache/`, `libraries/` and `versions/`. Snapshots are kept in `backups/` on the volume and named by the time
+`cache/`, `libraries/` and `versions/`. It also leaves out `bluemap/`, the rendered web map: it is large and
+is rendered again from the world. The map's settings are in `plugins/`, and are carried. Snapshots are kept in `backups/` on the volume and named by the time
 they were taken, in UTC, such as `20261211T140500Z.tar.gz`.
 
 **Snapshots live on the same volume as the world.** They protect against a bad edit or griefing. They do not
@@ -133,12 +139,57 @@ curl -H "Authorization: Bearer <token>" -H "Accept: application/json" \
   -X POST https://<address>/admin/backups/<name the upload answered>/restore
 ```
 
+## Web map
+
+`WEB_MAP=true` adds a map of the world that anyone with the address can look at and fly around in, in a
+browser: `/map/` on the environment's HTTPS address. It is rendered by the plugin
+[BlueMap](https://bluemap.bluecolored.de) 5.31, which the server downloads from Modrinth, checks against a
+SHA-256 in `webmap.go` and puts in `plugins/`. The status page links to the map, and `/status.json` has
+`"map": true`. Without `WEB_MAP=true` the plugin is removed on the next start and `/map/` answers 404.
+
+- **It downloads Minecraft's client file from Mojang.** BlueMap needs the game's textures and models, and
+  fetches the Minecraft client (about 40 MB) from Mojang's servers the first time. Setting `WEB_MAP=true`
+  accepts that download under [Minecraft's End User License Agreement](https://aka.ms/MinecraftEULA), as
+  `EULA=true` does for the server: the file is Mojang's, stays on the volume and is not to be passed on.
+- **The overworld only**, as one map called World. There is no map of the Nether or the End.
+- **Render a town, not the whole world.** `WEB_MAP_RADIUS=256` renders only the square that reaches 256
+  blocks from `WEB_MAP_X`, `WEB_MAP_Z` in each direction. Unset or `0`, everything that exists is rendered.
+- **It is public and read-only.** `/map/` needs no token, like the status page, and takes only GET and HEAD.
+  BlueMap's own web server listens on `127.0.0.1:8100` alone, and the server passes `/map/` on to it.
+  Players are not shown on the map.
+- **It keeps itself up to date.** BlueMap renders what changed, a little after the world is saved. To render
+  now, send `bluemap update world` from the admin page's console; `bluemap` alone says how far it is.
+- **The settings are written on every start**, at the end of BlueMap's files in `plugins/BlueMap/`, after a
+  line that says so: `core.conf`, `webserver.conf`, `plugin.conf` and `maps/world.conf`. What stands above
+  that line is kept. Every `plugins/bluemap-*.jar` is the server's to put there and to remove.
+- **Snapshots leave the rendered map out.** After a restore the map is rendered again where the world
+  differs.
+
+**What it costs.** Measured on an Apple Silicon Mac on 2026-12-15, with the 2,150 MB heap a 3 GiB
+environment gets, one render thread, `WEB_MAP_RADIUS=256` and a town of 431,572 blocks built at the centre:
+
+| | |
+|---|---|
+| Rendering the whole square from nothing (`bluemap force-update world`) | 54 seconds |
+| CPU of the Java process while rendering | about 1.9 cores: the render thread, and the game, the collector and the compiler beside it |
+| CPU of the Java process when nothing changes | 2 to 4 percent of a core; 2 to 3 with the map off |
+| Heap in use after a collection | 314 MB on a new world with the map loaded, 474 to 522 MB after the town was built and rendered |
+| The rendered map on the volume | 11 MB in 184 files |
+| Everything else BlueMap keeps on the volume | 46 MB, of which Minecraft's client file is 40 MB |
+
+Rendering is CPU work, about 100 core-seconds for this square, and it shares the environment's CPU with
+the game. With a quarter of a CPU that is seven minutes or more of rendering, during which the game gets
+less. Give an environment that has the map on 1 CPU or more, 2 while something large is being built, and
+keep the 3 GiB of memory. While nobody builds, the map costs nothing to speak of.
+
 ## What does not exist yet
 
 - **Backups are not copied off the volume by themselves.** Download a snapshot to keep a copy elsewhere.
 - **A large snapshot cannot be uploaded through the HTTPS address.** Infrared's edge takes request bodies up
   to about 100 MB. Downloads have no such limit.
-- **No map and no play in the browser.**
+- **No play in the browser.**
+- **The map cannot be asked to render again from the admin page's buttons.** The console there takes
+  BlueMap's own commands, such as `bluemap update world`.
 - **It is tested with a headless client, and not yet with the official Minecraft client.**
 
 ## Run it here
@@ -162,7 +213,10 @@ secure will not keep it. The bearer header works everywhere.
 | `BACKUP_EVERY` | `6h` | How often a snapshot is taken while the server runs, as a duration such as `30m` or `12h`. `0` or `off` turns the schedule off. |
 | `BACKUP_KEEP` | `4` | How many snapshots are kept. The oldest beyond that are deleted after each new one. |
 | `DATA_DIR` | `/data` | Where the runtime, the server, the world and the snapshots are kept. |
-| `PORT` | `8080` | The status page, the admin page and the websocket. |
+| `PORT` | `8080` | The status page, the admin page, the map and the websocket. |
+| `WEB_MAP` | `false` | `true` turns on the 3D map at `/map/`. It accepts BlueMap's download of Minecraft's client file from Mojang, under Minecraft's EULA. See [Web map](#web-map). |
+| `WEB_MAP_RADIUS` | `0` | How many blocks from the centre the map renders, in each direction. `0` is no limit. |
+| `WEB_MAP_X`, `WEB_MAP_Z` | `0`, `0` | The centre of the rendered square, and where the map opens. |
 | `ALLOW_PLAYERS` | not set | Minecraft names, separated by commas: the server's allow list is brought to exactly these on every start. Not set, the allow list is left as it is, which is what the admin page needs. Set and empty, nobody is allowed. |
 | `OP_PLAYERS` | none | Minecraft names made operators on every start. Nobody is removed. |
 | `PROXY_PROTOCOL` | `false` | `true` makes the game port read the PROXY protocol, so the server sees each player's own address behind Infrared's network service. Set it together with `proxyProtocol: true` on the zone's TCP port: with one and not the other, nobody can connect. |

@@ -21,11 +21,20 @@ type server struct {
 	console   *console
 	logs      *logLines
 	backups   *backups
+	webMap    webMap
 
 	command  func() *exec.Cmd // the Paper process to start; a test puts its own here
 	restores chan string      // a snapshot's name, for the supervisor to restore
 	stopWait time.Duration    // how long Paper gets to stop before it is killed
 	saveWait time.Duration    // how long Paper gets to say the world is saved
+
+	// A Paper that exits by itself is started again: at most maxStarts
+	// starts within startWindow, the first after restartWait and each
+	// further one after twice the wait before it.
+	maxStarts   int
+	startWindow time.Duration
+	restartWait time.Duration
+	starts      []time.Time // when Paper was started, the newest last; the supervisor's own
 }
 
 func newServer(st *status, every time.Duration, keep int) *server {
@@ -40,6 +49,10 @@ func newServer(st *status, every time.Duration, keep int) *server {
 		// Paper saves the world on stop. Kubernetes gives a pod 30 seconds.
 		stopWait: 25 * time.Second,
 		saveWait: 60 * time.Second,
+
+		maxStarts:   5,
+		startWindow: 10 * time.Minute,
+		restartWait: 5 * time.Second,
 	}
 }
 
@@ -72,6 +85,13 @@ func (s *server) run(ctx context.Context) {
 	if err := fetch(paperJar, jar); err != nil {
 		st.set("failed", err.Error())
 		return
+	}
+	if s.webMap.on {
+		st.set("fetching", bluemapJar.name)
+		if err := s.webMap.fetch(); err != nil {
+			st.set("failed", err.Error())
+			return
+		}
 	}
 	st.mu.Lock()
 	st.FetchSecs = time.Since(began).Seconds()
@@ -109,9 +129,14 @@ type child struct {
 
 // supervise starts Paper and waits: for it to exit, for ctx to end, which
 // stops it cleanly, or for a restore, which stops it, changes the world and
-// starts it again. A server that exited stays down until a restore.
+// starts it again. A Paper that exits by itself, a crash or its own watchdog
+// stopping it, is started again after a short wait. After maxStarts starts
+// within startWindow the supervisor gives up, and the server stays down
+// until a restore. A stop this process asked for is not a crash: it is
+// waited for where it was asked, and never comes by here.
 func (s *server) supervise(ctx context.Context) {
 	c := s.startChild()
+	var again <-chan time.Time // when to start Paper again after it exited
 	for {
 		var exited <-chan struct{}
 		if c != nil {
@@ -119,18 +144,33 @@ func (s *server) supervise(ctx context.Context) {
 		}
 		select {
 		case <-exited:
-			s.st.set("failed", fmt.Sprintf("the server exited: %v", c.err))
+			why := fmt.Sprintf("the server exited: %v", c.err)
 			c = nil
+			if wait, ok := s.restartIn(time.Now()); ok {
+				s.st.set("restarting", fmt.Sprintf("%s; starting it again in %s", why, wait.Round(time.Millisecond)))
+				again = time.After(wait)
+			} else {
+				s.st.set("failed", fmt.Sprintf("gave up after %d starts in %s: %s", s.maxStarts, s.startWindow, why))
+			}
+		case <-again:
+			again = nil
+			if c = s.startChild(); c != nil {
+				s.st.restarted(time.Now())
+			}
 		case <-ctx.Done():
 			if c != nil {
 				s.st.set("stopping", "saving the world")
 				s.st.set("stopped", s.stopChild(c))
+			} else if again != nil {
+				s.st.set("stopped", "")
 			}
 			return
 		case name := <-s.restores:
 			phase, detail := s.st.get()
 			s.st.set("restoring", name)
 			if stopped := s.restore(c, name); stopped {
+				// A start a person asked for: the count begins again.
+				again, s.starts = nil, nil
 				c = s.startChild()
 			} else {
 				s.st.set(phase, detail)
@@ -139,9 +179,26 @@ func (s *server) supervise(ctx context.Context) {
 	}
 }
 
+// restartIn says how long to wait before starting a Paper that exited by
+// itself, and false when it has been started maxStarts times within
+// startWindow already.
+func (s *server) restartIn(now time.Time) (time.Duration, bool) {
+	recent := 0
+	for _, at := range s.starts {
+		if now.Sub(at) < s.startWindow {
+			recent++
+		}
+	}
+	if recent >= s.maxStarts {
+		return 0, false
+	}
+	return s.restartWait << max(recent-1, 0), true
+}
+
 // startChild writes what this process owns in the server directory and
 // starts Paper there. It returns nil, with the phase failed, when it cannot.
 func (s *server) startChild() *child {
+	s.starts = append(s.starts[max(len(s.starts)-s.maxStarts, 0):], time.Now())
 	c, err := s.start()
 	if err != nil {
 		s.st.set("failed", err.Error())
@@ -161,6 +218,9 @@ func (s *server) start() (*child, error) {
 		return nil, err
 	}
 	if err := setProxyProtocol(filepath.Join(s.serverDir, "config", "paper-global.yml"), proxyProtocol()); err != nil {
+		return nil, err
+	}
+	if err := s.webMap.apply(s.serverDir); err != nil {
 		return nil, err
 	}
 	cmd := s.command()
@@ -323,7 +383,7 @@ func (s *server) requestRestore(name string) error {
 	if _, ok := s.backups.path(name); !ok {
 		return os.ErrNotExist
 	}
-	if phase, _ := s.st.get(); phase != "running" && phase != "failed" {
+	if phase, _ := s.st.get(); phase != "running" && phase != "failed" && phase != "restarting" {
 		return &notNow{phase}
 	}
 	select {
