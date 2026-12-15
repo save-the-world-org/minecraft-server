@@ -31,7 +31,7 @@ const gameAddr = "127.0.0.1:25565"
 type status struct {
 	mu sync.Mutex
 
-	Phase     string    `json:"phase"` // fetching, waiting, starting, running, restoring, stopping, stopped, failed
+	Phase     string    `json:"phase"` // fetching, waiting, starting, running, restarting, restoring, stopping, stopped, failed
 	Detail    string    `json:"detail,omitempty"`
 	Paper     string    `json:"paper"`
 	Java      string    `json:"java,omitempty"`
@@ -41,8 +41,14 @@ type status struct {
 	FetchSecs float64   `json:"fetchSeconds,omitempty"`
 	BootSecs  float64   `json:"bootSeconds,omitempty"`
 
+	// How often the supervisor started Paper again after it exited by
+	// itself, and when the first of those was.
+	Restarts      int        `json:"restarts"`
+	RestartsSince *time.Time `json:"restartsSince,omitempty"`
+
 	// Filled in for the status page and /status.json alone.
 	Admin  bool        `json:"admin"`
+	Map    bool        `json:"map"`
 	Backup *backupView `json:"backup,omitempty"`
 }
 
@@ -68,6 +74,16 @@ func (s *status) setIf(from, phase, detail string) bool {
 	return ok
 }
 
+// restarted counts one more start of Paper after it exited by itself.
+func (s *status) restarted(at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Restarts++; s.RestartsSince == nil {
+		at = at.UTC()
+		s.RestartsSince = &at
+	}
+}
+
 func (s *status) get() (phase, detail string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -78,7 +94,8 @@ func (s *status) snapshot() *status {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return &status{Phase: s.Phase, Detail: s.Detail, Paper: s.Paper, Java: s.Java, DataDir: s.DataDir,
-		HeapMB: s.HeapMB, Started: s.Started, FetchSecs: s.FetchSecs, BootSecs: s.BootSecs}
+		HeapMB: s.HeapMB, Started: s.Started, FetchSecs: s.FetchSecs, BootSecs: s.BootSecs,
+		Restarts: s.Restarts, RestartsSince: s.RestartsSince}
 }
 
 func main() {
@@ -87,31 +104,13 @@ func main() {
 	st := &status{Paper: paperJar.name, Started: time.Now().UTC(), HeapMB: heapMB(os.Getenv("MEMORY_LIMIT"))}
 	st.DataDir = dataDir(envOr("DATA_DIR", "/data"))
 	s := newServer(st, backupEvery(os.Getenv("BACKUP_EVERY")), backupKeep(os.Getenv("BACKUP_KEEP")))
+	s.webMap = readWebMap(filepath.Join(st.DataDir, "runtime"))
 	adm := newAdmin(s, os.Getenv("ADMIN_TOKEN"))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	mux := http.NewServeMux()
-	view := func() *status {
-		v := st.snapshot()
-		b := s.backups.view()
-		v.Admin, v.Backup = adm.on(), &b
-		return v
-	}
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { page.Execute(w, view()) })
-	mux.HandleFunc("GET /status.json", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(view())
-	})
-	// Every /admin route, and 404 for all of them while ADMIN_TOKEN is not set.
-	mux.Handle("/admin", adm)
-	mux.Handle("/admin/", adm)
-	// The game port over a websocket: each binary frame carries the bytes a
-	// Minecraft client would send over TCP. No Origin check, as a game client
-	// is not a browser page of ours.
-	mux.Handle("GET /ws", websocket.Server{Handler: proxyGame})
-	srv := &http.Server{Addr: ":" + port, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: ":" + port, Handler: routes(s, adm, mapAddr), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 			log.Fatalf("http: %v", err)
@@ -129,6 +128,33 @@ func main() {
 	shut, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	srv.Shutdown(shut)
+}
+
+// routes is everything this process serves on its one port.
+func routes(s *server, adm *admin, mapAddr string) *http.ServeMux {
+	mux := http.NewServeMux()
+	view := func() *status {
+		v := s.st.snapshot()
+		b := s.backups.view()
+		v.Admin, v.Map, v.Backup = adm.on(), s.webMap.on, &b
+		return v
+	}
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { page.Execute(w, view()) })
+	mux.HandleFunc("GET /status.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(view())
+	})
+	// Every /admin route, and 404 for all of them while ADMIN_TOKEN is not set.
+	mux.Handle("/admin", adm)
+	mux.Handle("/admin/", adm)
+	// The web map, for anyone, to look at: 404 while WEB_MAP is not true.
+	mux.Handle("/map", mapProxy(s.webMap.on, mapAddr))
+	mux.Handle("/map/", mapProxy(s.webMap.on, mapAddr))
+	// The game port over a websocket: each binary frame carries the bytes a
+	// Minecraft client would send over TCP. No Origin check, as a game client
+	// is not a browser page of ours.
+	mux.Handle("GET /ws", websocket.Server{Handler: proxyGame})
+	return mux
 }
 
 // proxyGame carries one websocket's binary frames to the game port and back.
@@ -241,6 +267,7 @@ dt{color:#9fb0c0}dd{margin:0;overflow-wrap:anywhere}a{color:#8ec5ff}
 </style></head><body><main>
 <h1>Minecraft server</h1>
 <span class="phase {{.Phase}}">{{.Phase}}</span> {{.Detail}}
+{{if .Restarts}}<p>The server exited by itself and was restarted {{.Restarts}} {{if eq .Restarts 1}}time{{else}}times{{end}} since {{.RestartsSince.Format "2006-01-02 15:04 UTC"}}.</p>{{end}}
 <dl>
 <dt>Server</dt><dd>{{.Paper}}</dd>
 <dt>Java heap</dt><dd>{{.HeapMB}} MB</dd>
@@ -251,6 +278,7 @@ dt{color:#9fb0c0}dd{margin:0;overflow-wrap:anywhere}a{color:#8ec5ff}
 {{with .Backup}}<dt>Newest snapshot</dt><dd>{{if .Newest}}{{.Newest.Format "2006-01-02 15:04 UTC"}}{{else}}none yet{{end}}</dd>
 <dt>Snapshot schedule</dt><dd>{{if .Schedule}}on, every {{.Every}}{{else}}off{{end}}</dd>
 {{if .Note}}<dt>Last snapshot</dt><dd>{{.Note}}</dd>{{end}}{{end}}
+<dt>Map</dt><dd>{{if .Map}}on, at <a href="/map/">/map/</a>{{else}}off{{end}}</dd>
 <dt>Admin page</dt><dd>{{if .Admin}}on, at <a href="/admin">/admin</a>{{else}}off. To turn it on, set the secret variable ADMIN_TOKEN to 16 characters or more and restart.{{end}}</dd>
 </dl>
 </main></body></html>

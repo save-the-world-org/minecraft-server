@@ -49,6 +49,7 @@ func testServer(t *testing.T, env ...string) *server {
 	st := &status{DataDir: t.TempDir(), HeapMB: 256}
 	s := newServer(st, 0, 4)
 	s.stopWait, s.saveWait = 10*time.Second, 10*time.Second
+	s.restartWait = 2 * time.Millisecond
 	s.backups.free = func(string) (uint64, error) { return 1 << 40, nil }
 	notes := filepath.Join(st.DataDir, "notes")
 	s.command = func() *exec.Cmd {
@@ -137,8 +138,119 @@ func TestSupervisorSaysWhenPaperExits(t *testing.T) {
 	if _, detail := s.st.get(); !strings.Contains(detail, "exit status 3") {
 		t.Fatalf("the detail is %q", detail)
 	}
-	if got := s.logs.tail(); len(got) != 1 || got[0] != "boom" {
+	if got := s.logs.tail(); len(got) != s.maxStarts || got[0] != "boom" {
 		t.Fatalf("the kept log lines: %q", got)
+	}
+}
+
+// crashOnce is a Paper that comes up and exits with the watchdog's status
+// the first time, and is fakePaper from then on.
+const crashOnce = `
+if [ ! -e crashed ]; then
+  : > crashed
+  echo '[14:05:00 INFO]: Done (0.1s)! For help, type "help"'
+  exit 70
+fi
+` + fakePaper
+
+func TestSupervisorStartsPaperAgainAfterACrash(t *testing.T) {
+	s := testServer(t)
+	notes := filepath.Join(s.st.DataDir, "notes")
+	s.command = func() *exec.Cmd {
+		cmd := exec.Command("sh", "-c", crashOnce)
+		cmd.Env = append(os.Environ(), "NOTES="+notes)
+		return cmd
+	}
+	stop := supervised(t, s)
+	until(t, "the second Paper to be up", func() bool { return s.st.snapshot().Restarts == 1 && phase(s) == "running" })
+	v := s.st.snapshot()
+	if v.RestartsSince == nil || time.Since(*v.RestartsSince) > time.Minute || v.Detail != "" {
+		t.Fatalf("after one crash: restarts since %v, detail %q", v.RestartsSince, v.Detail)
+	}
+	if !exists(s.serverDir, "crashed") {
+		t.Fatal("the first Paper never ran")
+	}
+	// The one that runs now takes commands, and a stop asked for ends it.
+	if err := s.console.send("list"); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	if got, p := s.st.snapshot().Restarts, phase(s); got != 1 || p != "stopped" {
+		t.Fatalf("after the stop: %d restarts, phase %s", got, p)
+	}
+}
+
+func TestSupervisorGivesUpAfterFiveStartsInTenMinutes(t *testing.T) {
+	s := testServer(t)
+	if s.maxStarts != 5 || s.startWindow != 10*time.Minute {
+		t.Fatalf("the limit is %d starts in %s", s.maxStarts, s.startWindow)
+	}
+	started := filepath.Join(s.st.DataDir, "started")
+	s.command = func() *exec.Cmd { return exec.Command("sh", "-c", `echo start >> "$0"; exit 70`, started) }
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); s.supervise(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	until(t, "the phase failed", func() bool { return phase(s) == "failed" })
+	if _, detail := s.st.get(); !strings.Contains(detail, "gave up after 5 starts in 10m0s") || !strings.Contains(detail, "exit status 70") {
+		t.Fatalf("the detail is %q", detail)
+	}
+	time.Sleep(50 * s.restartWait) // nothing starts it a sixth time
+	raw, _ := os.ReadFile(started)
+	if got := strings.Count(string(raw), "start"); got != 5 {
+		t.Fatalf("Paper was started %d times", got)
+	}
+	if got := s.st.snapshot().Restarts; got != 4 {
+		t.Fatalf("the status counts %d restarts", got)
+	}
+	if p := phase(s); p != "failed" {
+		t.Fatalf("the phase became %s", p)
+	}
+}
+
+func TestRestartWaitsLongerEachTimeAndForgetsOldStarts(t *testing.T) {
+	s := testServer(t)
+	s.restartWait = 5 * time.Second
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	for n, want := range []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second} {
+		s.starts = append(s.starts, now)
+		if wait, ok := s.restartIn(now); !ok || wait != want {
+			t.Errorf("after %d starts: wait %s, %v, want %s", n+1, wait, ok, want)
+		}
+	}
+	s.starts = append(s.starts, now)
+	if _, ok := s.restartIn(now.Add(9 * time.Minute)); ok {
+		t.Error("a sixth start within ten minutes was allowed")
+	}
+	if wait, ok := s.restartIn(now.Add(10 * time.Minute)); !ok || wait != 5*time.Second {
+		t.Errorf("ten minutes later: wait %s, %v", wait, ok)
+	}
+}
+
+func TestAStopThatWasAskedForIsNotACrash(t *testing.T) {
+	s := testServer(t)
+	stop := supervised(t, s)
+
+	// A restore stops Paper and starts it again: once, and not as a restart.
+	snap := "20261211T140500Z-uploaded.tar.gz"
+	snapshotOf(t, filepath.Join(s.backups.dir, snap), file("world/level.dat", "a good world"))
+	if err := s.requestRestore(snap); err != nil {
+		t.Fatal(err)
+	}
+	until(t, "Paper to be started again", func() bool { return strings.Count(notes(s), "start") == 2 && phase(s) == "running" })
+	time.Sleep(50 * s.restartWait)
+	if got := notes(s); got != "start stop start" {
+		t.Fatalf("Paper saw: %s", got)
+	}
+
+	// The shutdown stops it and leaves it stopped.
+	stop()
+	time.Sleep(50 * s.restartWait)
+	if got := notes(s); got != "start stop start stop" {
+		t.Fatalf("Paper saw: %s", got)
+	}
+	if v := s.st.snapshot(); v.Restarts != 0 || v.RestartsSince != nil || v.Phase != "stopped" {
+		t.Fatalf("after two stops that were asked for: %d restarts, phase %s", v.Restarts, v.Phase)
 	}
 }
 

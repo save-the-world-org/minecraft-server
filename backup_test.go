@@ -113,11 +113,15 @@ func TestArchiveRoundTripLeavesOutWhatPaperMakesAgain(t *testing.T) {
 		"plugins/thing.jar":          "a plugin",
 		"plugins/thing/config.yml":   "b: 2\n",
 		"plugins/empty-file":         "",
+		"plugins/BlueMap/core.conf":  "accept-download: true\n",
+		"world/bluemap/kept.txt":     "a bluemap folder that is not at the top",
 		"world/data/.hidden-is-fine": "x",
 	}
 	drop := []string{
 		"logs/latest.log", "cache/mojang.jar", "libraries/a/b.jar", "versions/26.3/server.jar",
 		"plugins/.paper-remapped/thing.jar", "world/.paper-remapped/x",
+		// What BlueMap 5.31 renders and downloads, which it makes again.
+		"bluemap/web/maps/world/tiles/0/x0/z0.prbm", "bluemap/web/index.html", "bluemap/minecraft-client-26.3.jar",
 	}
 	for rel, content := range keep {
 		write(t, src, rel, content)
@@ -143,7 +147,7 @@ func TestArchiveRoundTripLeavesOutWhatPaperMakesAgain(t *testing.T) {
 		t.Fatalf("our own snapshot does not verify: %v", err)
 	}
 	for _, name := range archiveNames(t, dest) {
-		for _, gone := range []string{"logs/", "cache/", "libraries/", "versions/", "a-link"} {
+		for _, gone := range []string{"logs/", "cache/", "libraries/", "versions/", "bluemap/", "a-link"} {
 			if strings.HasPrefix(name, gone) {
 				t.Errorf("the snapshot carries %s", name)
 			}
@@ -162,7 +166,7 @@ func TestArchiveRoundTripLeavesOutWhatPaperMakesAgain(t *testing.T) {
 			t.Errorf("%s came back as %.40q", rel, got)
 		}
 	}
-	for _, rel := range append(drop, "a-link", "logs", "cache", "libraries", "versions") {
+	for _, rel := range append(drop, "a-link", "logs", "cache", "libraries", "versions", "bluemap") {
 		if exists(out, rel) {
 			t.Errorf("%s came back", rel)
 		}
