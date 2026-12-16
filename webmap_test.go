@@ -303,8 +303,16 @@ func TestMapSaysSoWhenBlueMapIsNotUp(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	addr := strings.TrimPrefix(srv.URL, "http://")
 	srv.Close() // nothing listens there any more
-	if w := ask(testRoutes(t, true, addr), "GET", "/map/"); w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "not up") {
+	// A person gets a page that tries again, not a fault: the map starts
+	// after the server on every start, and a release is judged by its errors.
+	routes := testRoutes(t, true, addr)
+	w := ask(routes, "GET", "/map/")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "not up") || !strings.Contains(w.Body.String(), `http-equiv="refresh"`) || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("GET /map/ with BlueMap down answered %d %q", w.Code, w.Body.String())
+	}
+	// A map already open keeps asking for its files: they are not there yet.
+	if w := ask(routes, "GET", "/map/maps/world/live/players.json"); w.Code != http.StatusNotFound || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("a map file with BlueMap down answered %d", w.Code)
 	}
 }
 
