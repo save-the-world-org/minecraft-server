@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"html/template"
 	"io"
 	"log"
@@ -55,6 +56,7 @@ type status struct {
 	Version string      `json:"version,omitempty"`
 	Address string      `json:"address,omitempty"`
 	Funnel  string      `json:"-"`
+	Bedrock bool        `json:"bedrock"`
 }
 
 func (s *status) set(phase, detail string) {
@@ -110,6 +112,7 @@ func main() {
 	st.DataDir = dataDir(envOr("DATA_DIR", "/data"))
 	s := newServer(st, backupEvery(os.Getenv("BACKUP_EVERY")), backupKeep(os.Getenv("BACKUP_KEEP")))
 	s.webMap = readWebMap(filepath.Join(st.DataDir, "runtime"))
+	s.bedrock = readBedrock(filepath.Join(st.DataDir, "runtime"))
 	adm := newAdmin(s, os.Getenv("ADMIN_TOKEN"))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
@@ -142,6 +145,7 @@ func routes(s *server, adm *admin, mapAddr string) *http.ServeMux {
 		v := s.st.snapshot()
 		b := s.backups.view()
 		v.Admin, v.Map, v.Backup = adm.on(), s.webMap.on, &b
+		v.Bedrock = s.bedrock.on
 		sv := s.stats.view()
 		v.Stats = &sv
 		v.Title = motd(filepath.Join(s.serverDir, "server.properties"))
@@ -227,8 +231,12 @@ func dataDir(dir string) string {
 	return fallback
 }
 
-// ownProps are the lines of server.properties this process sets on every start.
-var ownProps = []string{"server-ip=", "server-port=25565", "enable-query=true", "query.port=25565"}
+// ownProps are the lines of server.properties this process sets on every
+// start. The query protocol answers on UDP 25565 unless Bedrock players use
+// that port.
+func ownProps(query bool) []string {
+	return []string{"server-ip=", "server-port=25565", fmt.Sprintf("enable-query=%t", query), "query.port=25565"}
+}
 
 // writeProps makes server.properties listen on every address of the pod, port
 // 25565, so a zone's port (Infrared's network service) reaches the game as
@@ -238,22 +246,23 @@ var ownProps = []string{"server-ip=", "server-port=25565", "enable-query=true", 
 // which a world's volume still holds. It also turns on Minecraft's query
 // protocol, the server's status over UDP, on the same port number, for a
 // zone that claims the port as UDP too.
-func writeProps(path string) error {
+func writeProps(path string, query bool) error {
+	own := ownProps(query)
 	old, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return os.WriteFile(path, []byte(strings.Join(ownProps, "\n")+"\nmotd=A Minecraft server on Infrared\n"), 0o644)
+		return os.WriteFile(path, []byte(strings.Join(own, "\n")+"\nmotd=A Minecraft server on Infrared\n"), 0o644)
 	}
 	if err != nil {
 		return err
 	}
 	var out []string
 	for _, line := range strings.Split(strings.TrimRight(string(old), "\n"), "\n") {
-		if key, _, ok := strings.Cut(line, "="); ok && slices.ContainsFunc(ownProps, func(p string) bool { return strings.HasPrefix(p, key+"=") }) {
+		if key, _, ok := strings.Cut(line, "="); ok && slices.ContainsFunc(own, func(p string) bool { return strings.HasPrefix(p, key+"=") }) {
 			continue
 		}
 		out = append(out, line)
 	}
-	out = append(out, ownProps...)
+	out = append(out, own...)
 	return os.WriteFile(path, []byte(strings.Join(out, "\n")+"\n"), 0o644)
 }
 
@@ -313,7 +322,8 @@ var page = template.Must(template.New("page").Funcs(viewFuncs).Parse(`<!doctype 
 <div class="join">{{if .Address}}<span class="muted">Join with Minecraft: Java Edition{{if .Version}} {{.Version}}{{end}}, under Multiplayer, Add Server</span>
 <div class="addr" id="addr">{{.Address}}</div>
 <button type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('addr').textContent).then(()=>{this.textContent='Copied'})">Copy the address</button>
-{{else}}<span class="muted">Minecraft: Java Edition{{if .Version}} {{.Version}}{{end}}. Ask whoever runs this server for its game address.</span>{{end}}</div>
+{{if .Bedrock}}<p class="muted" style="margin:.6rem 0 0">Bedrock Edition, on a phone, tablet or Windows: the same address, port 25565.</p>{{end}}
+{{else}}<span class="muted">Minecraft: Java Edition{{if .Version}} {{.Version}}{{end}}{{if .Bedrock}} or Bedrock Edition{{end}}. Ask whoever runs this server for its game address.</span>{{end}}</div>
 </div>
 
 {{with .Stats}}

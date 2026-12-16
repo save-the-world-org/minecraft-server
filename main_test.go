@@ -108,7 +108,7 @@ func TestUntarRefusesToLeaveItsFolder(t *testing.T) {
 
 func TestWriteProps(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "server.properties")
-	if err := writeProps(path); err != nil {
+	if err := writeProps(path, true); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(path)
@@ -117,7 +117,7 @@ func TestWriteProps(t *testing.T) {
 	}
 	// A world made by an earlier version: loopback only, with a line of the server's own.
 	os.WriteFile(path, []byte("difficulty=hard\nserver-ip=127.0.0.1\nserver-port=25565\nenable-query=false\n"), 0o644)
-	if err := writeProps(path); err != nil {
+	if err := writeProps(path, true); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = os.ReadFile(path)

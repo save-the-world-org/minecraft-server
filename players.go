@@ -11,9 +11,10 @@ import (
 	"strings"
 )
 
-// A Minecraft name: 1 to 16 letters, digits and underscores. Anything else
-// is dropped, so a name can never carry a second console command.
-var playerName = regexp.MustCompile(`^[A-Za-z0-9_]{1,16}$`)
+// A Minecraft name: 1 to 16 letters, digits and underscores, after the dot
+// Floodgate puts before a Bedrock player's name. Anything else is dropped,
+// so a name can never carry a second console command.
+var playerName = regexp.MustCompile(`^\.?[A-Za-z0-9_]{1,16}$`)
 
 // names reads a comma-separated list of Minecraft names from an environment
 // variable's value, in order, without repeats or names that cannot be one.

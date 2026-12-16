@@ -197,6 +197,27 @@ the game. With a quarter of a CPU that is seven minutes or more of rendering, du
 less. Give an environment that has the map on 1 CPU or more, 2 while something large is being built, and
 keep the 3 GiB of memory. While nobody builds, the map costs nothing to speak of.
 
+## Bedrock players
+
+`BEDROCK=true` lets players on Bedrock Edition (phones, tablets, Windows, and consoles through a workaround)
+join this Java server, through the plugins [Geyser](https://geysermc.org) 2.12.2 and Floodgate 2.2.5. Both
+are downloaded from GeyserMC, checked against a SHA-256 in `bedrock.go` and put in `plugins/`; without
+`BEDROCK=true` they are removed on the next start.
+
+- **They join on UDP 25565**, the port the zone already claims for the query protocol, over RakNet. The
+  query protocol is turned off while Bedrock is on, as both cannot listen there. A Bedrock player adds a
+  server with the game address and port 25565.
+- **No Java account is needed.** Floodgate lets a Bedrock player in with their Xbox account. Their name
+  shows with a dot before it, such as `.Steve`. With the allow list on, allow one from the console:
+  `fwhitelist add <gamertag>`. The guest mode applies to them too.
+- **NetherNet, Bedrock's newer transport, is not reachable yet.** Geyser listens for it on port 19133, TCP
+  and UDP, with its own signaling, inside the pod only: nothing registers the server with an outside
+  service. A zone that claims 19133 as TCP and UDP would open it.
+- **Geyser is configured through its environment variables** (`GEYSER_` and the setting's path), which it
+  reads over its own file, so the file in `plugins/Geyser-Spigot/` is never edited.
+- **Consoles have no box for a server address.** A PlayStation, Xbox or Switch reaches a server like this
+  only through a DNS workaround such as BedrockConnect.
+
 ## What does not exist yet
 
 - **Backups are not copied off the volume by themselves.** Download a snapshot to keep a copy elsewhere.
@@ -235,6 +256,7 @@ secure will not keep it. The bearer header works everywhere.
 | `ALLOW_PLAYERS` | not set | Minecraft names, separated by commas: the server's allow list is brought to exactly these on every start. Not set, the allow list is left as it is, which is what the admin page needs. Set and empty, nobody is allowed. |
 | `OP_PLAYERS` | none | Minecraft names made operators on every start. Nobody is removed. |
 | `PROXY_PROTOCOL` | `false` | `true` makes the game port read the PROXY protocol, so the server sees each player's own address behind Infrared's network service. Set it together with `proxyProtocol: true` on the zone's TCP port: with one and not the other, nobody can connect. |
+| `BEDROCK` | `false` | `true` lets Bedrock players join, through Geyser and Floodgate, on UDP 25565, and turns the query protocol off. See [Bedrock players](#bedrock-players). |
 | `GAME_ADDRESS` | none | The address players type into the game, such as the zone port's address. The control room shows it with a copy button. Not set, it says to ask for it. |
 | `FUNNEL_URL` | Darkshift's booking page | Where the control room's "Run your own world" leads, an `https://` address. `off` takes the link away. |
 | `MEMORY_LIMIT` | none | The container's memory limit in bytes. The Java heap is 70 percent of it, or 1024 MB when it is not set. |
