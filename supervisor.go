@@ -22,6 +22,7 @@ type server struct {
 	logs      *logLines
 	backups   *backups
 	webMap    webMap
+	guests    *guests
 
 	command  func() *exec.Cmd // the Paper process to start; a test puts its own here
 	restores chan string      // a snapshot's name, for the supervisor to restore
@@ -45,6 +46,7 @@ func newServer(st *status, every time.Duration, keep int) *server {
 		console:   &console{echo: logs.add},
 		logs:      logs,
 		backups:   newBackups(st.DataDir, every, keep),
+		guests:    newGuests(filepath.Join(st.DataDir, "guests.json")),
 		restores:  make(chan string),
 		// Paper saves the world on stop. Kubernetes gives a pod 30 seconds.
 		stopWait: 25 * time.Second,
@@ -249,6 +251,10 @@ func (s *server) start() (*child, error) {
 			fmt.Println(line)
 			line = ansi.ReplaceAllString(line, "")
 			s.logs.add(line)
+			// A guest who joins is put in the mode the admin page set.
+			for _, c := range s.guests.saw(line, listedNames(filepath.Join(s.serverDir, "ops.json"))) {
+				s.console.send(c)
+			}
 			if strings.Contains(line, "Done (") && strings.Contains(line, "For help") && s.st.setIf("starting", "running", "") {
 				s.st.mu.Lock()
 				s.st.BootSecs = time.Since(booted).Seconds()
@@ -261,6 +267,7 @@ func (s *server) start() (*child, error) {
 			}
 		}
 		s.console.detach()
+		s.guests.nobody()
 		c.err = cmd.Wait()
 		close(c.exited)
 	}()

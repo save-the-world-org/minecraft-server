@@ -59,6 +59,8 @@ func newAdmin(s *server, token string) *admin {
 	m.HandleFunc("POST /admin/logout", a.signedIn(a.logout))
 	m.HandleFunc("GET /admin/players.json", a.signedIn(a.playersJSON))
 	m.HandleFunc("POST /admin/players/{action}", a.signedIn(a.player))
+	m.HandleFunc("POST /admin/allow-list", a.signedIn(a.allowList))
+	m.HandleFunc("POST /admin/guests", a.signedIn(a.guestMode))
 	m.HandleFunc("POST /admin/command", a.signedIn(a.command))
 	m.HandleFunc("GET /admin/backups.json", a.signedIn(a.backupsJSON))
 	m.HandleFunc("POST /admin/backups", a.signedIn(a.upload))
@@ -288,6 +290,9 @@ type players struct {
 	Operators []string `json:"operators"`
 	AllowEnv  bool     `json:"allowListFromEnvironment"` // ALLOW_PLAYERS is set
 	AllowOff  bool     `json:"allowListOff"`             // white-list=false: anyone can join
+	GuestMode string   `json:"guestMode"`                // adventure, spectator, or "" for off
+	Builders  []string `json:"builders"`                 // guests who may build while a guest mode is on
+	Online    []string `json:"online"`
 	Log       []string `json:"log"`
 	detail    string
 }
@@ -296,7 +301,11 @@ func (a *admin) players() players {
 	dir := a.s.serverDir
 	phase, detail := a.s.st.get()
 	_, env := os.LookupEnv("ALLOW_PLAYERS")
+	mode, builders, online := a.s.guests.view()
 	return players{
+		GuestMode: mode,
+		Builders:  builders,
+		Online:    online,
 		Phase:     phase,
 		detail:    detail,
 		Allowed:   append([]string{}, listedNames(filepath.Join(dir, "whitelist.json"))...),
@@ -327,8 +336,10 @@ var playerActions = map[string]string{
 }
 
 func (a *admin) player(w http.ResponseWriter, r *http.Request) {
-	command, ok := playerActions[r.PathValue("action")]
-	if !ok {
+	action := r.PathValue("action")
+	command, ok := playerActions[action]
+	builder := action == "builder" || action == "unbuilder"
+	if !ok && !builder {
 		http.NotFound(w, r)
 		return
 	}
@@ -338,7 +349,52 @@ func (a *admin) player(w http.ResponseWriter, r *http.Request) {
 		a.answer(w, r, http.StatusBadRequest, "That is not a Minecraft name: 1 to 16 letters, digits and underscores.")
 		return
 	}
+	if builder {
+		lines, err := a.s.guests.setBuilder(name, action == "builder", a.ops())
+		a.kept(w, r, lines, err)
+		return
+	}
 	a.send(w, r, command+name)
+}
+
+func (a *admin) ops() []string { return listedNames(filepath.Join(a.s.serverDir, "ops.json")) }
+
+// kept answers a change to the guests' setting, which is kept on the volume
+// whether or not the server runs, and sends what it means for the players
+// online when it does.
+func (a *admin) kept(w http.ResponseWriter, r *http.Request, lines []string, err error) {
+	if errors.Is(err, errGuestMode) {
+		a.answer(w, r, http.StatusBadRequest, sentence(err.Error()))
+		return
+	}
+	if err != nil {
+		a.answer(w, r, http.StatusInternalServerError, "The setting could not be kept: "+sentence(err.Error()))
+		return
+	}
+	for _, line := range lines {
+		a.s.console.send(line) // no server, no players online: nothing is lost
+	}
+	a.answer(w, r, http.StatusOK, "Kept. It holds for everyone who joins from now on.")
+}
+
+// allowList turns Paper's allow list on or off. Paper writes the change to
+// server.properties itself, so it outlives a restart.
+func (a *admin) allowList(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	switch r.PostFormValue("on") {
+	case "true":
+		a.send(w, r, "whitelist on")
+	case "false":
+		a.send(w, r, "whitelist off")
+	default:
+		a.answer(w, r, http.StatusBadRequest, "Say on=true or on=false.")
+	}
+}
+
+func (a *admin) guestMode(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	lines, err := a.s.guests.setMode(strings.TrimSpace(r.PostFormValue("mode")), a.ops())
+	a.kept(w, r, lines, err)
 }
 
 func (a *admin) command(w http.ResponseWriter, r *http.Request) {
@@ -572,7 +628,7 @@ var adminFuncs = template.FuncMap{
 const adminStyle = `<style>
 body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#10151c;color:#e8edf2}
 main{max-width:46rem;margin:0 auto;padding:2rem 1rem 4rem}
-h1{font-size:1.4rem;margin:0 0 1rem}h2{font-size:1.1rem;margin:2.2rem 0 .6rem}
+h1{font-size:1.4rem;margin:0 0 1rem}h2{font-size:1.1rem;margin:2.2rem 0 .6rem}h3{font-size:1rem;margin:1.2rem 0 .2rem}
 a{color:#8ec5ff}
 .phase{display:inline-block;padding:.15rem .6rem;border-radius:1rem;background:#243447;font-weight:600}
 .running{background:#1f6f43}.failed{background:#8a2c2c}
@@ -598,13 +654,29 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 
 <h2>Allowed players</h2>
 {{if .AllowEnv}}<p class="note">ALLOW_PLAYERS is set. The allow list is brought back to that setting on every start, so a change made here lasts only until then. To keep changes made here, remove ALLOW_PLAYERS.</p>{{end}}
-{{if .AllowOff}}<p class="note">The allow list is off, so anyone with the address can join. To turn it on, send <code>whitelist on</code> in the console below.</p>{{end}}
+{{if .AllowOff}}<p class="note">The allow list is off, so anyone with the address can join.</p>
+<form class="row" method="post" action="/admin/allow-list"><input type="hidden" name="on" value="true"><button>Turn the allow list on</button></form>
+{{else}}<p>The allow list is on: only the players below, and the operators, can join.</p>
+<form class="row" method="post" action="/admin/allow-list" onsubmit="return confirm('Let anyone with the address join?')"><input type="hidden" name="on" value="false"><button class="danger">Turn the allow list off</button></form>{{end}}
 <table>{{range .Allowed}}<tr><td>{{.}}</td><td><form method="post" action="/admin/players/remove"><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form></td></tr>{{else}}<tr><td><small>Nobody yet.</small></td></tr>{{end}}</table>
 <form class="row" method="post" action="/admin/players/allow"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required><button>Allow</button></form>
 
 <h2>Operators</h2>
 <table>{{range .Operators}}<tr><td>{{.}}</td><td><form method="post" action="/admin/players/deop"><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form></td></tr>{{else}}<tr><td><small>Nobody yet.</small></td></tr>{{end}}</table>
 <form class="row" method="post" action="/admin/players/op"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required><button>Make operator</button></form>
+
+<h2>Guests</h2>
+<p>A guest is anyone who is not an operator. {{if eq .GuestMode "adventure"}}Guests are in <b>adventure</b> mode: they walk around and use doors and buttons, and cannot break or place a block.{{else if eq .GuestMode "spectator"}}Guests are in <b>spectator</b> mode: they fly through the world and touch nothing.{{else}}Guest mode is <b>off</b>: a guest plays in the game's own mode, survival unless you changed it, and can break and place blocks.{{end}}</p>
+<form class="row" method="post" action="/admin/guests">
+<button name="mode" value="adventure"{{if eq .GuestMode "adventure"}} disabled{{end}}>Look, don't touch</button>
+<button name="mode" value="spectator"{{if eq .GuestMode "spectator"}} disabled{{end}}>Watch only</button>
+<button name="mode" value="off"{{if not .GuestMode}} disabled{{end}}>Off</button></form>
+<small>It is set when a player joins, and now for everyone online. An operator is never changed.</small>
+<h3>Builders</h3>
+<p><small>Guests who may build while a guest mode is on: they are put in survival.</small></p>
+<table>{{range .Builders}}<tr><td>{{.}}</td><td><form method="post" action="/admin/players/unbuilder"><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form></td></tr>{{else}}<tr><td><small>Nobody yet.</small></td></tr>{{end}}</table>
+<form class="row" method="post" action="/admin/players/builder"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required><button>Let them build</button></form>
+<p><small>Online now: {{range $i, $n := .Online}}{{if $i}}, {{end}}{{$n}}{{else}}nobody{{end}}.</small></p>
 
 <h2>Console</h2>
 <form class="row" method="post" action="/admin/command"><input type="text" name="command" maxlength="256" placeholder="One command, such as: list" required><button>Send</button></form>
