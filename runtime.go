@@ -27,9 +27,9 @@ type pinned struct {
 // Paper, the Minecraft Java server this runs. To move to a newer build, change
 // all three lines from https://fill.papermc.io/v3/projects/paper/versions/<version>/builds/latest.
 var paperJar = pinned{
-	name:   "paper-26.3-263.jar",
-	url:    "https://fill-data.papermc.io/v1/objects/949a1b05063d5bfd9ca324509d1d4726f2051e5bc81bc5f6f5d96f56f3a6e392/paper-26.3-263.jar",
-	sha256: "949a1b05063d5bfd9ca324509d1d4726f2051e5bc81bc5f6f5d96f56f3a6e392",
+	name:   "paper-26.3-277.jar",
+	url:    "https://fill-data.papermc.io/v1/objects/7b1ede07ecd07adea3b6fa1f6438a4e05c9ad7884306f9f91529e702be66c425/paper-26.3-277.jar",
+	sha256: "7b1ede07ecd07adea3b6fa1f6438a4e05c9ad7884306f9f91529e702be66c425",
 }
 
 // Eclipse Temurin's Java 25 runtime, which Paper 26.3 needs, for each platform
