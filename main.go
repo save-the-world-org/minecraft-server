@@ -47,9 +47,14 @@ type status struct {
 	RestartsSince *time.Time `json:"restartsSince,omitempty"`
 
 	// Filled in for the status page and /status.json alone.
-	Admin  bool        `json:"admin"`
-	Map    bool        `json:"map"`
-	Backup *backupView `json:"backup,omitempty"`
+	Admin   bool        `json:"admin"`
+	Map     bool        `json:"map"`
+	Backup  *backupView `json:"backup,omitempty"`
+	Stats   *statsView  `json:"stats,omitempty"`
+	Title   string      `json:"title,omitempty"`
+	Version string      `json:"version,omitempty"`
+	Address string      `json:"address,omitempty"`
+	Funnel  string      `json:"-"`
 }
 
 func (s *status) set(phase, detail string) {
@@ -137,9 +142,30 @@ func routes(s *server, adm *admin, mapAddr string) *http.ServeMux {
 		v := s.st.snapshot()
 		b := s.backups.view()
 		v.Admin, v.Map, v.Backup = adm.on(), s.webMap.on, &b
+		sv := s.stats.view()
+		v.Stats = &sv
+		v.Title = motd(filepath.Join(s.serverDir, "server.properties"))
+		v.Version = gameVersion(v.Paper)
+		v.Address = strings.TrimSpace(os.Getenv("GAME_ADDRESS"))
+		v.Funnel = funnelURL()
 		return v
 	}
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { page.Execute(w, view()) })
+	// The control room. It answers 503 while the game has failed for good, so
+	// the platform's probes and release guard see a server that is down even
+	// though this page is up; the page still says why.
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		v := view()
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if v.Phase == "failed" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		page.Execute(w, v)
+	})
+	mux.HandleFunc("GET /goat.svg", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/svg+xml")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Write(goatSVG)
+	})
 	mux.HandleFunc("GET /status.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(view())
@@ -253,25 +279,67 @@ func envOr(key, def string) string {
 	return def
 }
 
-var page = template.Must(template.New("page").Parse(`<!doctype html>
+var page = template.Must(template.New("page").Funcs(viewFuncs).Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Minecraft server</title>
+<title>{{.Title}}</title>
+<link rel="icon" href="/goat.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Syncopate:wght@700&display=swap">
+` + brandStyle + `
 <style>
-body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#10151c;color:#e8edf2}
-main{max-width:34rem;margin:0 auto;padding:3rem 1rem}
-h1{font-size:1.4rem;margin:0 0 1.5rem}
-.phase{display:inline-block;padding:.15rem .6rem;border-radius:1rem;background:#243447;font-weight:600}
-.running{background:#1f6f43}.failed{background:#8a2c2c}
-dl{display:grid;grid-template-columns:auto 1fr;gap:.4rem 1.2rem;margin:1.5rem 0}
-dt{color:#9fb0c0}dd{margin:0;overflow-wrap:anywhere}a{color:#8ec5ff}
-</style></head><body><main>
-<h1>Minecraft server</h1>
-<span class="phase {{.Phase}}">{{.Phase}}</span> {{.Detail}}
+.hero{display:flex;flex-wrap:wrap;gap:1rem;align-items:stretch;margin:1.2rem 0 1.6rem}
+.join{flex:1 1 18rem;background:var(--panel);border:1px solid var(--line);border-radius:.8rem;padding:1rem 1.2rem}
+.join .addr{font:600 1.35rem/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--light);overflow-wrap:anywhere}
+.join button{margin-top:.6rem}
+.state{flex:1 1 14rem;background:var(--panel);border:1px solid var(--line);border-radius:.8rem;padding:1rem 1.2rem}
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(10.5rem,1fr));gap:.8rem;margin:1rem 0 1.6rem}
+.tile{background:var(--panel);border:1px solid var(--line);border-radius:.8rem;padding:.9rem 1rem}
+.tile b{display:block;font-size:1.6rem;line-height:1.2;color:var(--light);font-variant-numeric:tabular-nums}
+.tile span{color:var(--muted);font-size:.85rem}
+.strip{display:grid;grid-template-columns:repeat(30,1fr);gap:3px;height:2.2rem;margin:.4rem 0 .3rem}
+.strip i{border-radius:2px;background:var(--line)}
+.strip i.up{background:var(--green)}.strip i.down{background:var(--red)}
+.cta{background:linear-gradient(135deg,var(--teal),var(--panel));border:1px solid var(--teal);border-radius:.8rem;padding:1.2rem 1.4rem;margin:2rem 0}
+.cta h2{margin-top:0}
+.button{display:inline-block;background:var(--green);color:var(--dark);font-weight:700;padding:.55rem 1.1rem;border-radius:.5rem;text-decoration:none}
+.mapcard{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-radius:.8rem;padding:1rem 1.2rem;margin:0 0 1.6rem}
+</style></head><body><main id="room">
+<header class="brand"><img src="/goat.svg" alt="Darkshift" width="34" height="36"><span>Control room</span></header>
+<h1>{{.Title}}</h1>
+<div class="hero">
+<div class="state"><span class="phase {{.Phase}}">{{.Phase}}</span> {{.Detail}}
 {{if .Restarts}}<p>The server exited by itself and was restarted {{.Restarts}} {{if eq .Restarts 1}}time{{else}}times{{end}} since {{.RestartsSince.Format "2006-01-02 15:04 UTC"}}.</p>{{end}}
+{{with .Stats}}<p class="muted">{{.Online}} playing now{{if .Peak}}, {{.Peak}} at most at once{{end}}.</p>{{end}}</div>
+<div class="join">{{if .Address}}<span class="muted">Join with Minecraft: Java Edition{{if .Version}} {{.Version}}{{end}}, under Multiplayer, Add Server</span>
+<div class="addr" id="addr">{{.Address}}</div>
+<button type="button" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('addr').textContent).then(()=>{this.textContent='Copied'})">Copy the address</button>
+{{else}}<span class="muted">Minecraft: Java Edition{{if .Version}} {{.Version}}{{end}}. Ask whoever runs this server for its game address.</span>{{end}}</div>
+</div>
+
+{{with .Stats}}
+<div class="tiles">
+<div class="tile"><b>{{.Online}}</b><span>players online</span></div>
+<div class="tile"><b>{{if .TPS}}{{printf "%.1f" (index .TPS 0)}}{{else}}–{{end}}</b><span>ticks a second, of 20</span></div>
+<div class="tile"><b>{{if .TPS}}{{printf "%.1f" .MSPT}} ms{{else}}–{{end}}</b><span>a tick on average{{if .TPS}}; longest {{printf "%.0f" .MSPTMax}} ms{{end}}</span></div>
+<div class="tile"><b>{{pct .Uptime7d}}</b><span>up, last 7 days</span></div>
+<div class="tile"><b>{{if .CPUMax}}{{printf "%.2f" .CPU}}{{else}}{{printf "%.2f" .CPU}}{{end}}</b><span>CPU cores in use{{if .CPUMax}}, of {{printf "%.0f" .CPUMax}}{{end}}</span></div>
+<div class="tile"><b>{{bytes .Memory}}</b><span>memory in use{{if .MemoryMax}}, of {{bytes .MemoryMax}}{{end}}</span></div>
+<div class="tile"><b>{{bytes .World}}</b><span>the world on disk</span></div>
+<div class="tile"><b>{{printf "%.0f" .Hours}} h</b><span>played, by {{.Ever}} {{if eq .Ever 1}}player{{else}}players{{end}}</span></div>
+</div>
+<h2>Uptime</h2>
+<div class="strip" role="img" aria-label="Uptime of each of the last 30 days">{{range .Days}}<i class="{{if lt .Share 0.0}}{{else if ge .Share 0.99}}up{{else}}down{{end}}" title="{{.Day}}: {{pct .Share}}"></i>{{end}}</div>
+<p class="muted">Last 24 hours {{pct .Uptime24h}} · 7 days {{pct .Uptime7d}} · 30 days {{pct .Uptime30d}}. A minute counts as up when the game itself is running, not just this page.</p>
+{{end}}
+
+{{if .Map}}<div class="mapcard"><div><h2 style="margin:0">The world in 3D</h2><span class="muted">Fly over it in your browser. No account needed.</span></div><a class="button" href="/map/">Open the map</a></div>{{end}}
+
+<h2>Under the hood</h2>
 <dl>
 <dt>Server</dt><dd>{{.Paper}}</dd>
+{{if .Java}}<dt>Java</dt><dd>{{.Java}}</dd>{{end}}
 <dt>Java heap</dt><dd>{{.HeapMB}} MB</dd>
-<dt>World kept in</dt><dd>{{.DataDir}}</dd>
+<dt>World kept in</dt><dd>{{.DataDir}}{{with .Stats}}{{if .DiskTotal}}, a volume with {{bytes .DiskUsed}} of {{bytes .DiskTotal}} in use{{end}}{{end}}</dd>
 {{if .FetchSecs}}<dt>Fetched in</dt><dd>{{printf "%.0f" .FetchSecs}} s</dd>{{end}}
 {{if .BootSecs}}<dt>Started in</dt><dd>{{printf "%.0f" .BootSecs}} s</dd>{{end}}
 <dt>Up since</dt><dd>{{.Started.Format "2006-01-02 15:04 UTC"}}</dd>
@@ -280,6 +348,17 @@ dt{color:#9fb0c0}dd{margin:0;overflow-wrap:anywhere}a{color:#8ec5ff}
 {{if .Note}}<dt>Last snapshot</dt><dd>{{.Note}}</dd>{{end}}{{end}}
 <dt>Map</dt><dd>{{if .Map}}on, at <a href="/map/">/map/</a>{{else}}off{{end}}</dd>
 <dt>Admin page</dt><dd>{{if .Admin}}on, at <a href="/admin">/admin</a>{{else}}off. To turn it on, set the secret variable ADMIN_TOKEN to 16 characters or more and restart.{{end}}</dd>
+<dt>Numbers</dt><dd><a href="/status.json">/status.json</a></dd>
 </dl>
-</main></body></html>
+
+{{if .Funnel}}<section class="cta"><h2>Run your own world</h2>
+<p>This server runs on Infrared, Darkshift's platform for running software. It keeps the world backed up, draws the live map and can run a bot next to the game that builds for you. The town here was built that way.</p>
+<a class="button" href="{{.Funnel}}">Book a call</a></section>{{end}}
+
+<footer>Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.</footer>
+</main>
+<script>
+setInterval(()=>{if(document.hidden)return;fetch('/',{cache:'no-store'}).then(r=>r.text()).then(t=>{const d=new DOMParser().parseFromString(t,'text/html').getElementById('room');if(d)document.getElementById('room').innerHTML=d.innerHTML}).catch(()=>{})},20000)
+</script>
+</body></html>
 `))

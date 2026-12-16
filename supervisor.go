@@ -23,6 +23,7 @@ type server struct {
 	backups   *backups
 	webMap    webMap
 	guests    *guests
+	stats     *stats
 
 	command  func() *exec.Cmd // the Paper process to start; a test puts its own here
 	restores chan string      // a snapshot's name, for the supervisor to restore
@@ -47,6 +48,7 @@ func newServer(st *status, every time.Duration, keep int) *server {
 		logs:      logs,
 		backups:   newBackups(st.DataDir, every, keep),
 		guests:    newGuests(filepath.Join(st.DataDir, "guests.json")),
+		stats:     newStats(filepath.Join(st.DataDir, "stats.json")),
 		restores:  make(chan string),
 		// Paper saves the world on stop. Kubernetes gives a pod 30 seconds.
 		stopWait: 25 * time.Second,
@@ -119,6 +121,7 @@ func (s *server) run(ctx context.Context) {
 			"-jar", jar, "--nogui")
 	}
 	go s.schedule(ctx)
+	go s.sample(ctx)
 	s.supervise(ctx)
 }
 
@@ -250,7 +253,9 @@ func (s *server) start() (*child, error) {
 			line := sc.Text()
 			fmt.Println(line)
 			line = ansi.ReplaceAllString(line, "")
-			s.logs.add(line)
+			if !s.stats.read(line) {
+				s.logs.add(line)
+			}
 			// A guest who joins is put in the mode the admin page set.
 			for _, c := range s.guests.saw(line, listedNames(filepath.Join(s.serverDir, "ops.json"))) {
 				s.console.send(c)
@@ -268,6 +273,7 @@ func (s *server) start() (*child, error) {
 		}
 		s.console.detach()
 		s.guests.nobody()
+		s.stats.gone()
 		c.err = cmd.Wait()
 		close(c.exited)
 	}()
