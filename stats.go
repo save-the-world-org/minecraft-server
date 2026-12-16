@@ -26,7 +26,7 @@ type stats struct {
 	now  func() time.Time
 
 	// Kept on the volume.
-	First   time.Time                `json:"first"`   // the first minute this server was sampled
+	First   time.Time                `json:"first"`   // the first minute the game was seen running
 	Hours   map[string]int           `json:"hours"`   // "2006-01-02T15" UTC: minutes the game was running
 	Players map[string]*playerRecord `json:"players"` // by lower case name
 	Peak    int                      `json:"peak"`    // the most players online at once
@@ -175,7 +175,12 @@ func (s *stats) minute(up bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now().UTC()
+	// The count starts with the first minute the game ran: a new server's
+	// first fetch and boot are not downtime.
 	if s.First.IsZero() {
+		if !up {
+			return
+		}
 		s.First = now.Truncate(time.Minute)
 	}
 	if up {
@@ -374,29 +379,20 @@ func (srv *server) running() bool {
 	return phase == "running"
 }
 
-// container reads the container's own CPU and memory from its cgroup (v2).
-// Where there is none, as on a laptop, it reads nothing.
+// container reads the container's own CPU and memory from its cgroup: v2,
+// or v1 where that is what there is, as under gVisor. Where there is
+// neither, as on a laptop, it reads nothing.
 func (s *stats) container() {
-	const cg = "/sys/fs/cgroup/"
-	mem, _ := readInt(cg + "memory.current")
-	memMax, _ := readInt(cg + "memory.max")
-	usage := int64(-1)
-	if raw, err := os.ReadFile(cg + "cpu.stat"); err == nil {
-		for _, line := range strings.Split(string(raw), "\n") {
-			if v, ok := strings.CutPrefix(line, "usage_usec "); ok {
-				usage, _ = strconv.ParseInt(v, 10, 64)
-			}
-		}
+	s.readContainer("/sys/fs/cgroup/")
+}
+
+func (s *stats) readContainer(cg string) {
+	mem, memMax, usage, cpuMax := cgroupV2(cg)
+	if usage < 0 {
+		mem, memMax, usage, cpuMax = cgroupV1(cg)
 	}
-	cpuMax := 0.0
-	if raw, err := os.ReadFile(cg + "cpu.max"); err == nil {
-		if q, p, ok := strings.Cut(strings.TrimSpace(string(raw)), " "); ok && q != "max" {
-			qn, _ := strconv.ParseFloat(q, 64)
-			pn, _ := strconv.ParseFloat(p, 64)
-			if pn > 0 {
-				cpuMax = qn / pn
-			}
-		}
+	if memMax >= 1<<60 {
+		memMax = 0 // no limit
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -410,6 +406,49 @@ func (s *stats) container() {
 		}
 		s.lastCPU, s.lastAt = usage, now
 	}
+}
+
+// cgroupV2 reads memory in bytes, CPU used in microseconds and the CPU limit
+// in cores; usage is -1 when there is no v2 cgroup.
+func cgroupV2(cg string) (mem, memMax, usage int64, cpuMax float64) {
+	usage = -1
+	raw, err := os.ReadFile(cg + "cpu.stat")
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "usage_usec "); ok {
+			usage, _ = strconv.ParseInt(v, 10, 64)
+		}
+	}
+	mem, _ = readInt(cg + "memory.current")
+	memMax, _ = readInt(cg + "memory.max")
+	if raw, err := os.ReadFile(cg + "cpu.max"); err == nil {
+		if q, p, ok := strings.Cut(strings.TrimSpace(string(raw)), " "); ok && q != "max" {
+			qn, _ := strconv.ParseFloat(q, 64)
+			pn, _ := strconv.ParseFloat(p, 64)
+			if pn > 0 {
+				cpuMax = qn / pn
+			}
+		}
+	}
+	return
+}
+
+// cgroupV1 reads the same from v1's files; usage is -1 when there are none.
+func cgroupV1(cg string) (mem, memMax, usage int64, cpuMax float64) {
+	usage = -1
+	if ns, err := readInt(cg + "cpuacct/cpuacct.usage"); err == nil {
+		usage = ns / 1000
+	}
+	mem, _ = readInt(cg + "memory/memory.usage_in_bytes")
+	memMax, _ = readInt(cg + "memory/memory.limit_in_bytes")
+	quota, err1 := readInt(cg + "cpu/cpu.cfs_quota_us")
+	period, err2 := readInt(cg + "cpu/cpu.cfs_period_us")
+	if err1 == nil && err2 == nil && quota > 0 && period > 0 {
+		cpuMax = float64(quota) / float64(period)
+	}
+	return
 }
 
 func readInt(path string) (int64, error) {

@@ -23,8 +23,8 @@ address.
   to join, players online, ticks a second and tick time, CPU and memory, the world's size, uptime over 24
   hours, 7 and 30 days with a bar for each day, hours played, the newest snapshot and a link to the map. It
   names no player; the admin page lists who has played. It answers 503 while the game has failed for good,
-  so the platform sees the server as down although the page is up. Uptime counts a minute as up only when
-  the game is running, and a minute this process did not see as down. The numbers that outlive a restart
+  so the platform sees the server as down although the page is up. Uptime counts from the first minute the game
+  ran, a minute as up only when the game is running, and a minute this process did not see as down. The numbers that outlive a restart
   are kept in `stats.json` on the volume. The page carries Darkshift's goat and a "Run your own world" link
   (`FUNNEL_URL`).
 - **A 3D map in the browser** at `/map/`, when `WEB_MAP=true`. See [Web map](#web-map).

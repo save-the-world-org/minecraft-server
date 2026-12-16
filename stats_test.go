@@ -52,6 +52,13 @@ func TestStatsPlayersAndUptime(t *testing.T) {
 	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
 	s.now = func() time.Time { return now }
 
+	// Minutes before the game first ran do not count.
+	for range 5 {
+		s.minute(false)
+	}
+	if u := s.uptime(time.Hour); u != -1 {
+		t.Errorf("before the game ever ran, uptime is %v", u)
+	}
 	// Two hours of minutes: the first up, the second down.
 	for range 60 {
 		s.minute(true)
@@ -145,6 +152,32 @@ func TestGameVersion(t *testing.T) {
 	for jar, want := range map[string]string{"paper-26.3-263.jar": "26.3", "paper-26.4.1-12.jar": "26.4.1", "other.jar": ""} {
 		if got := gameVersion(jar); got != want {
 			t.Errorf("%s: %q", jar, got)
+		}
+	}
+}
+
+func TestStatsReadTheCgroup(t *testing.T) {
+	for name, files := range map[string]map[string]string{
+		"v2": {"cpu.stat": "usage_usec 1000000\nuser_usec 1\n", "memory.current": "1048576\n", "memory.max": "3221225472\n", "cpu.max": "100000 100000\n"},
+		"v1": {"cpuacct/cpuacct.usage": "1000000000\n", "memory/memory.usage_in_bytes": "1048576\n", "memory/memory.limit_in_bytes": "3221225472\n", "cpu/cpu.cfs_quota_us": "100000\n", "cpu/cpu.cfs_period_us": "100000\n"},
+	} {
+		dir := t.TempDir() + "/"
+		for f, body := range files {
+			write(t, dir, f, body)
+		}
+		s := newStats(filepath.Join(t.TempDir(), "stats.json"))
+		now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+		s.now = func() time.Time { return now }
+		s.readContainer(dir)
+		now = now.Add(10 * time.Second)
+		if name == "v2" {
+			write(t, dir, "cpu.stat", "usage_usec 6000000\n")
+		} else {
+			write(t, dir, "cpuacct/cpuacct.usage", "6000000000\n")
+		}
+		s.readContainer(dir)
+		if v := s.view(); v.CPU != 0.5 || v.CPUMax != 1 || v.Memory != 1<<20 || v.MemoryMax != 3<<30 {
+			t.Errorf("%s: %+v", name, v)
 		}
 	}
 }
