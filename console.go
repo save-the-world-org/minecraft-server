@@ -48,6 +48,19 @@ func (c *console) send(line string) error {
 	return err
 }
 
+// sendQuiet writes one console command without showing it in the log: the
+// server's own questions, such as the stats' tps.
+func (c *console) sendQuiet(line string) error {
+	line = oneLine(line)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.w == nil {
+		return errNoServer
+	}
+	_, err := io.WriteString(c.w, line+"\n")
+	return err
+}
+
 func oneLine(s string) string {
 	return strings.NewReplacer("\r", "", "\n", "").Replace(s)
 }

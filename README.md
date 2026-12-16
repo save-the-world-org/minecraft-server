@@ -15,11 +15,18 @@ address.
 - **Each player's own address.** With `proxyProtocol: true` on the zone's TCP port and `PROXY_PROTOCOL=true`
   here, the server sees the address each player connects from. Set both or neither: with one and not the
   other, nobody can connect.
-- **An admin page** at `/admin`: the allow list, the operators, a one-line console and the backups. A change
+- **An admin page** at `/admin`: the allow list, the operators, the guest mode, who has played, a one-line
+  console, the backups and how to restore. A change
   there needs no restart, so nobody playing is dropped.
 - **Backups.** Snapshots of the world on a schedule, kept on the volume, with download, upload and restore.
-- **A status page** at `/`, and the same as JSON at `/status.json`: what the server is doing, when the newest
-  snapshot was taken, and whether the admin page, the map and the snapshot schedule are on.
+- **A control room** at `/`, and the same as JSON at `/status.json`: what the server is doing, the address
+  to join, players online, ticks a second and tick time, CPU and memory, the world's size, uptime over 24
+  hours, 7 and 30 days with a bar for each day, hours played, the newest snapshot and a link to the map. It
+  names no player; the admin page lists who has played. It answers 503 while the game has failed for good,
+  so the platform sees the server as down although the page is up. Uptime counts a minute as up only when
+  the game is running, and a minute this process did not see as down. The numbers that outlive a restart
+  are kept in `stats.json` on the volume. The page carries Darkshift's goat and a "Run your own world" link
+  (`FUNNEL_URL`).
 - **A 3D map in the browser** at `/map/`, when `WEB_MAP=true`. See [Web map](#web-map).
 - **It starts the server again after a crash.** When the server exits by itself, it is started again after
   a few seconds: at most 5 starts in 10 minutes, each after a longer wait. Then the phase is `failed` and
@@ -228,6 +235,8 @@ secure will not keep it. The bearer header works everywhere.
 | `ALLOW_PLAYERS` | not set | Minecraft names, separated by commas: the server's allow list is brought to exactly these on every start. Not set, the allow list is left as it is, which is what the admin page needs. Set and empty, nobody is allowed. |
 | `OP_PLAYERS` | none | Minecraft names made operators on every start. Nobody is removed. |
 | `PROXY_PROTOCOL` | `false` | `true` makes the game port read the PROXY protocol, so the server sees each player's own address behind Infrared's network service. Set it together with `proxyProtocol: true` on the zone's TCP port: with one and not the other, nobody can connect. |
+| `GAME_ADDRESS` | none | The address players type into the game, such as the zone port's address. The control room shows it with a copy button. Not set, it says to ask for it. |
+| `FUNNEL_URL` | Darkshift's booking page | Where the control room's "Run your own world" leads, an `https://` address. `off` takes the link away. |
 | `MEMORY_LIMIT` | none | The container's memory limit in bytes. The Java heap is 70 percent of it, or 1024 MB when it is not set. |
 
 ## Not affiliated

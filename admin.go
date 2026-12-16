@@ -596,6 +596,7 @@ type adminView struct {
 	Running bool
 	Backups backupList
 	Refresh bool
+	Played  []playerRow
 }
 
 func (a *admin) page(w http.ResponseWriter, r *http.Request) {
@@ -613,7 +614,7 @@ func (a *admin) page(w http.ResponseWriter, r *http.Request) {
 	p := a.players()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	adminPage.Execute(w, adminView{players: p, Detail: p.detail, Running: p.Phase == "running",
-		Backups: a.backupList(), Refresh: r.URL.Query().Get("after") != ""})
+		Backups: a.backupList(), Refresh: r.URL.Query().Get("after") != "", Played: a.s.stats.players()})
 }
 
 var adminFuncs = template.FuncMap{
@@ -625,34 +626,28 @@ var adminFuncs = template.FuncMap{
 	},
 }
 
-const adminStyle = `<style>
-body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#10151c;color:#e8edf2}
-main{max-width:46rem;margin:0 auto;padding:2rem 1rem 4rem}
-h1{font-size:1.4rem;margin:0 0 1rem}h2{font-size:1.1rem;margin:2.2rem 0 .6rem}h3{font-size:1rem;margin:1.2rem 0 .2rem}
-a{color:#8ec5ff}
-.phase{display:inline-block;padding:.15rem .6rem;border-radius:1rem;background:#243447;font-weight:600}
-.running{background:#1f6f43}.failed{background:#8a2c2c}
-.note{background:#1b2430;border-left:3px solid #c9a227;padding:.5rem .8rem;margin:.8rem 0}
-table{border-collapse:collapse;width:100%}td,th{text-align:left;padding:.3rem .8rem .3rem 0;vertical-align:middle}
-th{color:#9fb0c0;font-weight:400}
+const adminStyle = `<link rel="icon" href="/goat.svg" type="image/svg+xml">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Syncopate:wght@700&display=swap">` + brandStyle + `<style>
+main{max-width:50rem}
+nav{display:flex;flex-wrap:wrap;gap:.4rem 1rem;margin:1rem 0;padding:.6rem 0;border-bottom:1px solid var(--line);font-size:.9rem}
 form{display:inline}form.row{display:flex;gap:.5rem;margin:.5rem 0;flex-wrap:wrap}
-input[type=text],input[type=password]{font:inherit;padding:.3rem .5rem;border-radius:.3rem;border:1px solid #3a4a5c;background:#0b0f14;color:inherit;flex:1;min-width:10rem}
-button{font:inherit;padding:.3rem .8rem;border-radius:.3rem;border:1px solid #3a4a5c;background:#243447;color:inherit;cursor:pointer}
-button.danger{border-color:#8a2c2c}
-pre{background:#0b0f14;padding:.8rem;border-radius:.3rem;overflow:auto;max-height:24rem;font-size:.8rem;line-height:1.35}
-small{color:#9fb0c0}
+input[type=text],input[type=password]{font:inherit;padding:.35rem .6rem;border-radius:.4rem;border:1px solid var(--line);background:#00131a;color:inherit;flex:1;min-width:10rem}
+pre{background:#00131a;padding:.8rem;border-radius:.4rem;overflow:auto;max-height:24rem;font-size:.8rem;line-height:1.35}
+ol li{margin:.4rem 0}
 </style>`
 
 var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 {{if .Refresh}}<meta http-equiv="refresh" content="4;url=/admin">{{end}}
 <title>Minecraft server admin</title>` + adminStyle + `</head><body><main>
+<header class="brand"><img src="/goat.svg" alt="Darkshift" width="30" height="31"><span>Control room · admin</span></header>
 <h1>Minecraft server admin</h1>
+<nav><a href="/">Control room</a><a href="#players">Players</a><a href="#guests">Guests</a><a href="#console">Console</a><a href="#backups">Backups</a><a href="#restore">How to restore</a></nav>
 <p><span class="phase {{.Phase}}">{{.Phase}}</span> {{.Detail}}
 <form method="post" action="/admin/logout" style="float:right"><button>Sign out</button></form></p>
 {{if not .Running}}<p class="note">The server takes commands only while it is running. The lists below are what is on the volume.</p>{{end}}
 
-<h2>Allowed players</h2>
+<h2 id="players">Allowed players</h2>
 {{if .AllowEnv}}<p class="note">ALLOW_PLAYERS is set. The allow list is brought back to that setting on every start, so a change made here lasts only until then. To keep changes made here, remove ALLOW_PLAYERS.</p>{{end}}
 {{if .AllowOff}}<p class="note">The allow list is off, so anyone with the address can join.</p>
 <form class="row" method="post" action="/admin/allow-list"><input type="hidden" name="on" value="true"><button>Turn the allow list on</button></form>
@@ -665,7 +660,7 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 <table>{{range .Operators}}<tr><td>{{.}}</td><td><form method="post" action="/admin/players/deop"><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form></td></tr>{{else}}<tr><td><small>Nobody yet.</small></td></tr>{{end}}</table>
 <form class="row" method="post" action="/admin/players/op"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required><button>Make operator</button></form>
 
-<h2>Guests</h2>
+<h2 id="guests">Guests</h2>
 <p>A guest is anyone who is not an operator. {{if eq .GuestMode "adventure"}}Guests are in <b>adventure</b> mode: they walk around and use doors and buttons, and cannot break or place a block.{{else if eq .GuestMode "spectator"}}Guests are in <b>spectator</b> mode: they fly through the world and touch nothing.{{else}}Guest mode is <b>off</b>: a guest plays in the game's own mode, survival unless you changed it, and can break and place blocks.{{end}}</p>
 <form class="row" method="post" action="/admin/guests">
 <button name="mode" value="adventure"{{if eq .GuestMode "adventure"}} disabled{{end}}>Look, don't touch</button>
@@ -678,13 +673,18 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 <form class="row" method="post" action="/admin/players/builder"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required><button>Let them build</button></form>
 <p><small>Online now: {{range $i, $n := .Online}}{{if $i}}, {{end}}{{$n}}{{else}}nobody{{end}}.</small></p>
 
-<h2>Console</h2>
+<h2>Who has played</h2>
+<table><tr><th>Player</th><th>First seen</th><th>Last seen</th><th>Visits</th><th>Hours</th></tr>
+{{range .Played}}<tr><td>{{.Name}}{{if .Online}} <small>· online</small>{{end}}</td><td>{{.First.Format "2006-01-02"}}</td><td>{{.Last.Format "2006-01-02 15:04"}}</td><td>{{.Joins}}</td><td>{{printf "%.1f" .Hours}}</td></tr>
+{{else}}<tr><td colspan="5"><small>Nobody yet. Counted from the first join after this page was added.</small></td></tr>{{end}}</table>
+
+<h2 id="console">Console</h2>
 <form class="row" method="post" action="/admin/command"><input type="text" name="command" maxlength="256" placeholder="One command, such as: list" required><button>Send</button></form>
 <small>The server looks a name up with Mojang and answers here. <a href="/admin">Reload</a> to see newer lines.</small>
 <pre>{{range .Log}}{{.}}
 {{else}}No lines yet.{{end}}</pre>
 
-<h2>Backups</h2>
+<h2 id="backups">Backups</h2>
 {{with .Backups}}
 <p>{{if .Schedule}}A snapshot is taken every {{.Every}} while the server runs.{{else}}The schedule is off.{{end}} The newest {{.Keep}} are kept.
 Snapshots are on the same volume as the world: download one to keep a copy elsewhere.</p>
@@ -700,6 +700,27 @@ Snapshots are on the same volume as the world: download one to keep a copy elsew
 <form class="row" method="post" action="/admin/backups/now"><button>Back up now</button></form>
 <form class="row" method="post" action="/admin/backups" enctype="multipart/form-data"><input type="file" name="snapshot" accept=".gz,.tgz,application/gzip" required><button>Upload</button></form>
 {{end}}
+
+<h2 id="restore">How to restore</h2>
+<p>There are two kinds of copy of this world. Pick the newest one from before whatever went wrong.</p>
+<h3>1. A snapshot on this page</h3>
+<ol>
+<li>Find the snapshot under <a href="#backups">Backups</a>. Its name is the time it was taken, in UTC: <code>20261216T120000Z</code> is 16 December 2026, 12:00 UTC.</li>
+<li>Press <b>Restore</b> beside it. The server stops, which drops everyone playing.</li>
+<li>A snapshot of the world as it is now is taken first, named with <code>-before-restore</code>, so a restore can itself be undone the same way.</li>
+<li>The snapshot replaces the world and the server starts again, in about a minute. The control room says <code>restoring</code> meanwhile. If the snapshot cannot be put in place, the world from before is put back.</li>
+<li>The map draws the restored world again over the next few minutes.</li>
+</ol>
+<p><small>Snapshots live on the same disk as the world. They undo griefing or a bad change, not the loss of the disk. Download one now and then to keep it somewhere else.</small></p>
+<h3>2. A copy Infrared keeps off this server</h3>
+<p>When the environment has backups on, Infrared also copies the whole disk to storage of its own, encrypted with a key only your organization's copies use. Those copies survive losing the disk. To bring one back, ask Darkshift and say which copy you want; doing it yourself, from Infrared, is coming.</p>
+<h3>3. A world from somewhere else</h3>
+<ol>
+<li>Pack the server's folder, the one that holds <code>world/</code> and <code>server.properties</code>, as a <code>.tar.gz</code>.</li>
+<li>Upload it under <a href="#backups">Backups</a>. It is kept only if it reads as a snapshot.</li>
+<li>Press <b>Restore</b> beside it.</li>
+</ol>
+<p><small>A Bedrock world, from a console or a phone, has to be converted to a Java world first.</small></p>
 </main></body></html>
 `))
 
