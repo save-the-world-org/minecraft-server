@@ -67,6 +67,10 @@ After five wrong tokens in a row, from anyone, no token is taken for a minute.
 
 - **Allowed players and operators.** Type a Minecraft name and press the button. The server looks the name
   up with Mojang, so a name nobody holds is refused. Its answer shows in the log lines on the page.
+- **Guests.** What a player who is not an operator may do: look but not touch (adventure), watch only
+  (spectator), or off, which leaves the game's own mode. It is set when a player joins and at once for
+  everyone online, and it is kept on the volume. A builder is a guest who may build anyway. The allow list
+  has a switch here too.
 - **Console.** Send one command to the server, such as `list` or `say hello`. `stop` is refused: the platform
   restarts the server, so restart the environment there.
 - **Log.** The newest 200 lines of the server's log.
@@ -88,6 +92,10 @@ the admin page then lasts only until the next start, and the page says so.
 | `POST /admin/players/remove` | Remove a player from the allow list. Form field `name`. |
 | `POST /admin/players/op` | Make a player an operator. Form field `name`. |
 | `POST /admin/players/deop` | Make a player no longer an operator. Form field `name`. |
+| `POST /admin/allow-list` | Turn the allow list on or off. Form field `on`: `true` or `false`. |
+| `POST /admin/guests` | Set the guest mode. Form field `mode`: `adventure`, `spectator` or `off`. |
+| `POST /admin/players/builder` | Let a guest build while a guest mode is on. Form field `name`. |
+| `POST /admin/players/unbuilder` | Make a builder a guest again. Form field `name`. |
 | `POST /admin/command` | Send one console command. Form field `command`, at most 256 characters. |
 | `GET /admin/backups.json` | The snapshots, the schedule, and how the last snapshot and restore went. |
 | `POST /admin/backups/now` | Take a snapshot now. |
