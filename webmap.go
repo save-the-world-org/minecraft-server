@@ -201,6 +201,13 @@ func copyChecked(src, dest, sum string) error {
 // BlueMap's web app asks for everything by relative address (./assets,
 // settings.json, maps/...), so it works under /map/ as it is, as long as the
 // address ends in the slash: /map is sent on to /map/.
+const mapStarting = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="refresh" content="5"><title>The map is starting</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;margin:0;background:#10151c;color:#e8edf2;display:grid;place-items:center;min-height:100vh}</style>
+</head><body><main><h1>The map is starting</h1><p>The map is not up: it starts with the server, a little after it. This page tries again by itself.</p></main></body></html>
+`
+
 func mapProxy(on bool, addr string) http.Handler {
 	if !on {
 		return http.NotFoundHandler()
@@ -223,8 +230,19 @@ func mapProxy(on bool, addr string) http.Handler {
 			resp.Header.Del("Set-Cookie")
 			return nil
 		},
+		// The map starts a little after the server, on every start. That is
+		// no fault, so it is not answered as one: a person gets a page that
+		// tries again by itself, and a map already open, which keeps asking
+		// for its files, is told they are not there yet.
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			http.Error(w, "The map is not up: it starts with the server, a little after it.", http.StatusBadGateway)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Retry-After", "5")
+			if r.URL.Path == "/" || r.URL.Path == "" {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				io.WriteString(w, mapStarting)
+				return
+			}
+			http.Error(w, "The map is not up: it starts with the server, a little after it.", http.StatusNotFound)
 		},
 	}
 	strip := http.StripPrefix("/map", proxy)
