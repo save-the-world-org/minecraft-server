@@ -22,6 +22,7 @@ type server struct {
 	logs      *logLines
 	backups   *backups
 	webMap    webMap
+	bedrock   bedrock
 	guests    *guests
 	stats     *stats
 
@@ -90,6 +91,13 @@ func (s *server) run(ctx context.Context) {
 		st.set("failed", err.Error())
 		return
 	}
+	if s.bedrock.on {
+		st.set("fetching", "Geyser and Floodgate")
+		if err := s.bedrock.fetch(); err != nil {
+			st.set("failed", err.Error())
+			return
+		}
+	}
 	if s.webMap.on {
 		st.set("fetching", bluemapJar.name)
 		if err := s.webMap.fetch(); err != nil {
@@ -117,8 +125,12 @@ func (s *server) run(ctx context.Context) {
 
 	heap := strconv.Itoa(st.HeapMB) + "M"
 	s.command = func() *exec.Cmd {
-		return exec.Command(java, "-Xms"+heap, "-Xmx"+heap, "-XX:+UseG1GC", "-Djava.io.tmpdir="+os.TempDir(),
-			"-jar", jar, "--nogui")
+		args := append([]string{"-Xms" + heap, "-Xmx" + heap, "-XX:+UseG1GC", "-Djava.io.tmpdir=" + os.TempDir()}, s.bedrock.javaFlags()...)
+		cmd := exec.Command(java, append(args, "-jar", jar, "--nogui")...)
+		if env := s.bedrock.env(); env != nil {
+			cmd.Env = append(os.Environ(), env...)
+		}
+		return cmd
 	}
 	go s.schedule(ctx)
 	go s.sample(ctx)
@@ -219,13 +231,16 @@ func (s *server) start() (*child, error) {
 	if err := os.WriteFile(filepath.Join(s.serverDir, "eula.txt"), []byte("eula=true\n"), 0o644); err != nil {
 		return nil, err
 	}
-	if err := writeProps(filepath.Join(s.serverDir, "server.properties")); err != nil {
+	if err := writeProps(filepath.Join(s.serverDir, "server.properties"), !s.bedrock.on); err != nil {
 		return nil, err
 	}
 	if err := setProxyProtocol(filepath.Join(s.serverDir, "config", "paper-global.yml"), proxyProtocol()); err != nil {
 		return nil, err
 	}
 	if err := s.webMap.apply(s.serverDir); err != nil {
+		return nil, err
+	}
+	if err := s.bedrock.apply(s.serverDir); err != nil {
 		return nil, err
 	}
 	cmd := s.command()

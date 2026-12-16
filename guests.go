@@ -64,7 +64,7 @@ func (g *guests) save() error {
 //
 // A chat line starts with the speaker in angle brackets, so nobody can type
 // one of these.
-var cameOrWent = regexp.MustCompile(`^\[[0-9:]+ INFO\]: ([A-Za-z0-9_]{1,16}) (joined|left) the game$`)
+var cameOrWent = regexp.MustCompile(`^\[[0-9:]+ INFO\]: (\.?[A-Za-z0-9_]{1,16}) (joined|left) the game$`)
 
 func has(list []string, name string) bool {
 	return slices.ContainsFunc(list, func(n string) bool { return strings.EqualFold(n, name) })

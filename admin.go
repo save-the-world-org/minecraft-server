@@ -290,6 +290,7 @@ type players struct {
 	Operators []string `json:"operators"`
 	AllowEnv  bool     `json:"allowListFromEnvironment"` // ALLOW_PLAYERS is set
 	AllowOff  bool     `json:"allowListOff"`             // white-list=false: anyone can join
+	Bedrock   bool     `json:"bedrock"`                  // Bedrock players can join, through Geyser and Floodgate
 	GuestMode string   `json:"guestMode"`                // adventure, spectator, or "" for off
 	Builders  []string `json:"builders"`                 // guests who may build while a guest mode is on
 	Online    []string `json:"online"`
@@ -303,6 +304,7 @@ func (a *admin) players() players {
 	_, env := os.LookupEnv("ALLOW_PLAYERS")
 	mode, builders, online := a.s.guests.view()
 	return players{
+		Bedrock:   a.s.bedrock.on,
 		GuestMode: mode,
 		Builders:  builders,
 		Online:    online,
@@ -653,6 +655,7 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 <form class="row" method="post" action="/admin/allow-list"><input type="hidden" name="on" value="true"><button>Turn the allow list on</button></form>
 {{else}}<p>The allow list is on: only the players below, and the operators, can join.</p>
 <form class="row" method="post" action="/admin/allow-list" onsubmit="return confirm('Let anyone with the address join?')"><input type="hidden" name="on" value="false"><button class="danger">Turn the allow list off</button></form>{{end}}
+{{if .Bedrock}}<p><small>Bedrock players join through Floodgate, by their Xbox gamertag, and show here with a dot before it. To allow one, send <code>fwhitelist add &lt;gamertag&gt;</code> in the console.</small></p>{{end}}
 <table>{{range .Allowed}}<tr><td>{{.}}</td><td><form method="post" action="/admin/players/remove"><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form></td></tr>{{else}}<tr><td><small>Nobody yet.</small></td></tr>{{end}}</table>
 <form class="row" method="post" action="/admin/players/allow"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required><button>Allow</button></form>
 
