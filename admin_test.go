@@ -240,6 +240,40 @@ func TestAdminRefusesAPostFromAnotherSite(t *testing.T) {
 	}
 }
 
+// Behind the platform's edge the request reaches the server under an
+// internal address, while the browser's Origin names the public one.
+func TestAdminSignInBehindTheEdge(t *testing.T) {
+	a, _ := testAdmin(t, testToken)
+	signIn := url.Values{"token": {testToken}}
+	behind := func(with ...string) int {
+		r := httptest.NewRequest("POST", "http://minecraft-server.internal:8080/admin/login", strings.NewReader(signIn.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Origin", "https://minecraft.example.com")
+		for _, h := range with {
+			name, value, _ := strings.Cut(h, ": ")
+			r.Header.Set(name, value)
+		}
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, r)
+		return w.Code
+	}
+	if c := behind("Sec-Fetch-Site: same-origin"); c != http.StatusSeeOther {
+		t.Errorf("a browser's own sign-in behind the edge answered %d", c)
+	}
+	if c := behind("X-Forwarded-Host: minecraft.example.com"); c != http.StatusSeeOther {
+		t.Errorf("a sign-in forwarded for the page's host answered %d", c)
+	}
+	if c := behind(); c != http.StatusForbidden {
+		t.Errorf("a sign-in whose Origin names neither host answered %d", c)
+	}
+	if c := behind("Sec-Fetch-Site: cross-site", "X-Forwarded-Host: minecraft.example.com"); c != http.StatusForbidden {
+		t.Errorf("a sign-in the browser calls cross-site answered %d", c)
+	}
+	if c := behind("Sec-Fetch-Site: same-site", "X-Forwarded-Host: minecraft.example.com"); c != http.StatusForbidden {
+		t.Errorf("a sign-in from a sibling site answered %d", c)
+	}
+}
+
 func TestAdminPlayers(t *testing.T) {
 	a, sent := testAdmin(t, testToken)
 	for _, bad := range []string{"", "bad name", "Ada\nstop", "Ada;stop", "seventeen_letters", "Ad@", "Ada stop"} {
