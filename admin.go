@@ -94,15 +94,33 @@ func (a *admin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a.mux.ServeHTTP(w, r)
 }
 
-// sameOrigin is false when the request carries an Origin header that names
-// another host than the one it was sent to.
+// sameOrigin is false when the browser says the request comes from another
+// site. Browsers say so in Sec-Fetch-Site, which a page cannot set. Without
+// it, the Origin header must name the host the request was sent to: the Host
+// header, or, behind the platform's edge, which forwards to an internal
+// address, the host the edge was reached on (X-Forwarded-Host). Neither
+// header can be set by another site's page.
 func sameOrigin(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none":
+		return true
+	case "cross-site", "same-site":
+		return false
+	}
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true
 	}
 	u, err := url.Parse(origin)
-	return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, r.Host) {
+		return true
+	}
+	fwd, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Host"), ",")
+	fwd = strings.TrimSpace(fwd)
+	return fwd != "" && strings.EqualFold(u.Host, fwd)
 }
 
 // checkToken compares a token with ADMIN_TOKEN in constant time. After five
