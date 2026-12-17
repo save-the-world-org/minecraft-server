@@ -100,7 +100,7 @@ func TestAdminGuestsAndAllowListSwitch(t *testing.T) {
 		t.Errorf("players.json: %+v", p)
 	}
 	html := call(a, "GET", "/admin", nil, "Bearer").Body.String()
-	for _, want := range []string{"<b>spectator</b>", "Turn the allow list off", `action="/admin/players/unbuilder"`, "Online now: Guest."} {
+	for _, want := range []string{"<b>spectator</b>", "Turn the allow list off", `action="/admin/players/unbuilder"`, `Online now: <b id="online">Guest</b>`} {
 		if !strings.Contains(html, want) {
 			t.Errorf("the admin page lacks %q", want)
 		}

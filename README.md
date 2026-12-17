@@ -208,8 +208,10 @@ are downloaded from GeyserMC, checked against a SHA-256 in `bedrock.go` and put 
   query protocol is turned off while Bedrock is on, as both cannot listen there. A Bedrock player adds a
   server with the game address and port 25565.
 - **No Java account is needed.** Floodgate lets a Bedrock player in with their Xbox account. Their name
-  shows with a dot before it, such as `.Steve`. With the allow list on, allow one from the console:
-  `fwhitelist add <gamertag>`. The guest mode applies to them too.
+  shows with a dot before it, such as `.Steve`. With the allow list on, allow one on the admin page: type
+  their gamertag and choose Bedrock (it sends `fwhitelist add <gamertag>`, spaces as underscores). The
+  player has to try joining once first, as Floodgate only allows a gamertag it has seen. The guest mode
+  applies to them too.
 - **NetherNet, Bedrock's newer transport, is not reachable yet.** Geyser listens for it on port 19133, TCP
   and UDP, with its own signaling, inside the pod only: nothing registers the server with an outside
   service. A zone that claims 19133 as TCP and UDP would open it.

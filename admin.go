@@ -189,9 +189,9 @@ func (a *admin) allowed(r *http.Request) (ok bool, code int, why string) {
 		ok, locked := a.checkToken(strings.TrimSpace(bearer))
 		switch {
 		case locked:
-			return false, http.StatusTooManyRequests, "Too many wrong tokens. Try again in a minute."
+			return false, http.StatusTooManyRequests, "Too many wrong passwords. Try again in a minute."
 		case !ok:
-			return false, http.StatusUnauthorized, "That token is not right."
+			return false, http.StatusUnauthorized, "That password is not right."
 		}
 		return true, 0, ""
 	}
@@ -240,13 +240,51 @@ func (a *admin) answer(w http.ResponseWriter, r *http.Request, code int, msg str
 		return
 	}
 	if good {
-		// The page reloads itself once, a few seconds on, for Paper's answer.
-		http.Redirect(w, r, "/admin?after=1", http.StatusSeeOther)
+		// What was done shows at the top of the page for a few seconds,
+		// through a cookie that only this host can set (__Host-), and the
+		// page opens at the section the change was made in. It reloads
+		// itself once, a few seconds on, for Paper's answer.
+		http.SetCookie(w, &http.Cookie{Name: saidCookie, Value: url.QueryEscape(msg), Path: "/",
+			MaxAge: 15, HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode})
+		http.Redirect(w, r, "/admin?after=1"+sectionFor(r.URL.Path), http.StatusSeeOther)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(code)
 	sorryPage.Execute(w, msg)
+}
+
+// saidCookie carries what a change did to the page it redirects to.
+const saidCookie = "__Host-admin-said"
+
+// said is the last change's message, while its cookie lasts.
+func said(r *http.Request) string {
+	c, err := r.Cookie(saidCookie)
+	if err != nil {
+		return ""
+	}
+	msg, err := url.QueryUnescape(c.Value)
+	if err != nil || len(msg) > 300 {
+		return ""
+	}
+	return msg
+}
+
+// sectionFor is the part of the page a change was made in.
+func sectionFor(path string) string {
+	switch {
+	case strings.HasPrefix(path, "/admin/players/op"), strings.HasPrefix(path, "/admin/players/deop"):
+		return "#operators"
+	case strings.HasPrefix(path, "/admin/players/builder"), strings.HasPrefix(path, "/admin/players/unbuilder"), path == "/admin/guests":
+		return "#guests"
+	case strings.HasPrefix(path, "/admin/players"), path == "/admin/allow-list":
+		return "#players"
+	case path == "/admin/command":
+		return "#console"
+	case strings.HasPrefix(path, "/admin/backups"):
+		return "#backups"
+	}
+	return ""
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -259,9 +297,9 @@ func (a *admin) login(w http.ResponseWriter, r *http.Request) {
 	ok, locked := a.checkToken(strings.TrimSpace(r.PostFormValue("token")))
 	switch {
 	case locked:
-		a.signIn(w, r, http.StatusTooManyRequests, "Too many wrong tokens. Try again in a minute.")
+		a.signIn(w, r, http.StatusTooManyRequests, "Too many wrong passwords. Try again in a minute.")
 	case !ok:
-		a.signIn(w, r, http.StatusUnauthorized, "That token is not right.")
+		a.signIn(w, r, http.StatusUnauthorized, "That password is not right.")
 	default:
 		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: a.newSession(), Path: "/admin",
 			MaxAge: int(sessionLife.Seconds()), HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode})
@@ -365,6 +403,13 @@ func (a *admin) player(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	name := strings.TrimSpace(r.PostFormValue("name"))
+	// A Bedrock player is allowed through Floodgate, by their Xbox gamertag,
+	// whose spaces Floodgate spells as underscores. Floodgate lists them with
+	// a dot before the name, and takes them off its own way too.
+	bedrock := a.s.bedrock.on && r.PostFormValue("edition") == "bedrock"
+	if bedrock {
+		name = strings.TrimPrefix(strings.ReplaceAll(name, " ", "_"), ".")
+	}
 	if !playerName.MatchString(name) {
 		a.answer(w, r, http.StatusBadRequest, "That is not a Minecraft name: 1 to 16 letters, digits and underscores.")
 		return
@@ -373,6 +418,12 @@ func (a *admin) player(w http.ResponseWriter, r *http.Request) {
 		lines, err := a.s.guests.setBuilder(name, action == "builder", a.ops())
 		a.kept(w, r, lines, err)
 		return
+	}
+	switch {
+	case action == "allow" && bedrock:
+		command = "fwhitelist add "
+	case action == "remove" && strings.HasPrefix(name, "."):
+		command, name = "fwhitelist remove ", name[1:]
 	}
 	a.send(w, r, command+name)
 }
@@ -455,7 +506,7 @@ func (a *admin) send(w http.ResponseWriter, r *http.Request, line string) {
 		a.answer(w, r, http.StatusConflict, sentence(err.Error()))
 		return
 	}
-	a.answer(w, r, http.StatusOK, "Sent. Paper answers in its log, at /admin and in /admin/players.json.")
+	a.answer(w, r, http.StatusOK, "Sent. The server's answer shows in the console on the admin page and in /admin/players.json.")
 }
 
 // sentence gives an error's text a capital and a full stop.
@@ -617,6 +668,7 @@ type adminView struct {
 	Backups backupList
 	Refresh bool
 	Played  []playerRow
+	Said    string // what the last change did, for a few seconds
 }
 
 func (a *admin) page(w http.ResponseWriter, r *http.Request) {
@@ -634,7 +686,7 @@ func (a *admin) page(w http.ResponseWriter, r *http.Request) {
 	p := a.players()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	adminPage.Execute(w, adminView{players: p, Detail: p.detail, Running: p.Phase == "running",
-		Backups: a.backupList(), Refresh: r.URL.Query().Get("after") != "", Played: a.s.stats.players()})
+		Backups: a.backupList(), Refresh: r.URL.Query().Get("after") != "", Played: a.s.stats.players(), Said: said(r)})
 }
 
 var adminFuncs = template.FuncMap{
@@ -644,42 +696,116 @@ var adminFuncs = template.FuncMap{
 		}
 		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
 	},
+	// iso is a time for a <time> element, which the page's script shows in
+	// the reader's own time zone; utc is what shows without the script.
+	"iso": func(t time.Time) string { return t.UTC().Format(time.RFC3339) },
+	"utc": func(t time.Time) string { return t.UTC().Format("Mon 2 Jan 2006, 15:04 UTC") },
+	"kind": func(name string) string {
+		switch {
+		case strings.Contains(name, beforeRestore):
+			return "Taken before a restore"
+		case strings.Contains(name, uploaded):
+			return "Uploaded"
+		}
+		return "Snapshot"
+	},
+	"every": everyText,
+}
+
+// everyText says a schedule's Go duration, 6h0m0s, as a person would: 6 hours.
+func everyText(d string) string {
+	v, err := time.ParseDuration(d)
+	if err != nil || v <= 0 {
+		return d
+	}
+	unit := func(n int, one string) string {
+		if n == 1 {
+			return "1 " + one
+		}
+		return fmt.Sprintf("%d %ss", n, one)
+	}
+	switch {
+	case v%time.Hour == 0:
+		return unit(int(v/time.Hour), "hour")
+	case v%time.Minute == 0:
+		return unit(int(v/time.Minute), "minute")
+	}
+	return v.String()
 }
 
 const adminStyle = `<link rel="icon" href="/goat.svg" type="image/svg+xml">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Syncopate:wght@700&display=swap">` + brandStyle + `<style>
 main{max-width:50rem}
-nav{display:flex;flex-wrap:wrap;gap:.4rem 1rem;margin:1rem 0;padding:.6rem 0;border-bottom:1px solid var(--line);font-size:.9rem}
-form{display:inline}form.row{display:flex;gap:.5rem;margin:.5rem 0;flex-wrap:wrap}
-input[type=text],input[type=password]{font:inherit;padding:.35rem .6rem;border-radius:.4rem;border:1px solid var(--line);background:#00131a;color:inherit;flex:1;min-width:10rem}
-pre{background:#00131a;padding:.8rem;border-radius:.4rem;overflow:auto;max-height:24rem;font-size:.8rem;line-height:1.35}
+nav{position:sticky;top:0;z-index:1;background:var(--dark);display:flex;flex-wrap:wrap;gap:.4rem 1rem;margin:1rem 0;padding:.6rem 0;border-bottom:1px solid var(--line);font-size:.9rem}
+h2{scroll-margin-top:4rem}
+form{display:inline}form.row{display:flex;gap:.5rem;margin:.5rem 0;flex-wrap:wrap;align-items:center}
+input[type=text],input[type=password],select{font:inherit;padding:.35rem .6rem;border-radius:.4rem;border:1px solid var(--line);background:#00131a;color:inherit}
+input[type=text],input[type=password]{flex:1;min-width:0;width:10rem}
+input[type=file]{max-width:100%;color:var(--muted)}
+pre{background:#00131a;padding:.8rem;border-radius:.4rem;overflow:auto;max-height:24rem;font-size:.8rem;line-height:1.35;white-space:pre-wrap;overflow-wrap:anywhere}
 ol li{margin:.4rem 0}
+.scroll{overflow-x:auto}
+td.act{text-align:right}td.act>*{margin:.15rem 0 .15rem .3rem}
+td.act a{display:inline-block;padding:.35rem .4rem}
+.done{background:var(--panel);border-left:3px solid var(--green);padding:.5rem .8rem;margin:.8rem 0}
+.summary{display:flex;flex-wrap:wrap;gap:.4rem 1.4rem;align-items:center;margin:.6rem 0}
+.pill{display:inline-block;padding:0 .5rem;border-radius:1rem;background:var(--teal);font-size:.75rem;margin-left:.4rem;vertical-align:middle}
+.sub{display:block;font-size:.75rem;color:var(--muted);overflow-wrap:anywhere}
+@media (max-width:34rem){th.hide,td.hide{display:none}}
 </style>`
+
+// adminScript shows every <time> in the reader's own time zone, with how long
+// ago it was where asked; keeps the console and who is online current; and
+// stops a form from being sent twice.
+const adminScript = `<script>
+(function(){
+var rtf=window.Intl&&Intl.RelativeTimeFormat?new Intl.RelativeTimeFormat(undefined,{numeric:'auto'}):null;
+function ago(d){if(!rtf)return'';var s=(d-Date.now())/1000,a=Math.abs(s),u=a<60?['second',1]:a<3600?['minute',60]:a<86400?['hour',3600]:['day',86400];return rtf.format(Math.round(s/u[1]),u[0]);}
+function times(){document.querySelectorAll('time[datetime]').forEach(function(t){var d=new Date(t.getAttribute('datetime'));if(isNaN(d))return;
+var f=t.hasAttribute('data-date')?d.toLocaleDateString(undefined,{day:'numeric',month:'short',year:'numeric'}):d.toLocaleString(undefined,{weekday:'short',day:'numeric',month:'short',hour:'numeric',minute:'2-digit'});
+t.title=d.toString();t.textContent=t.hasAttribute('data-ago')?f+' · '+ago(d):f;});}
+times();setInterval(times,60000);
+if(/[?&]after=/.test(location.search))setTimeout(function(){location.replace('/admin'+location.hash)},4000);
+document.querySelectorAll('form').forEach(function(f){f.addEventListener('submit',function(){var b=f.querySelector('button[type=submit],button:not([type])');
+setTimeout(function(){if(b){b.disabled=true;b.textContent=f.dataset.busy||'Working…';}},0);});});
+var pre=document.getElementById('log'),online=document.getElementById('online');
+if(pre)pre.scrollTop=pre.scrollHeight;
+function poll(){if(document.hidden)return;fetch('/admin/players.json',{headers:{Accept:'application/json'},credentials:'same-origin'}).then(function(r){return r.ok?r.json():null}).then(function(p){if(!p)return;
+if(pre&&p.log){var end=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-8;pre.textContent=p.log.length?p.log.join('\n'):'No lines yet.';if(end)pre.scrollTop=pre.scrollHeight;}
+if(online){var n=p.online||[];online.textContent=n.length?n.join(', '):'nobody';}}).catch(function(){});}
+setInterval(poll,5000);
+})();
+</script>`
 
 var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-{{if .Refresh}}<meta http-equiv="refresh" content="4;url=/admin">{{end}}
+{{if .Refresh}}<noscript><meta http-equiv="refresh" content="4;url=/admin"></noscript>{{end}}
 <title>Minecraft server admin</title>` + adminStyle + `</head><body><main>
 <header class="brand"><img src="/goat.svg" alt="Darkshift" width="30" height="31"><span>Control room · admin</span></header>
 <h1>Minecraft server admin</h1>
 <nav><a href="/">Control room</a><a href="#players">Players</a><a href="#guests">Guests</a><a href="#console">Console</a><a href="#backups">Backups</a><a href="#restore">How to restore</a></nav>
-<p><span class="phase {{.Phase}}">{{.Phase}}</span> {{.Detail}}
-<form method="post" action="/admin/logout" style="float:right"><button>Sign out</button></form></p>
+{{if .Said}}<p class="done" role="status">{{.Said}}</p>{{end}}
+<div class="summary"><span><span class="phase {{.Phase}}">{{.Phase}}</span> {{.Detail}}</span>
+<span>Online now: <b id="online">{{range $i, $n := .Online}}{{if $i}}, {{end}}{{$n}}{{else}}nobody{{end}}</b></span>
+{{with .Backups.Snapshots}}<span>Newest snapshot: <time datetime="{{iso (index . 0).Time}}" data-ago>{{utc (index . 0).Time}}</time></span>{{end}}
+<form method="post" action="/admin/logout" style="margin-left:auto"><button>Sign out</button></form></div>
 {{if not .Running}}<p class="note">The server takes commands only while it is running. The lists below are what is on the volume.</p>{{end}}
 
 <h2 id="players">Allowed players</h2>
 {{if .AllowEnv}}<p class="note">ALLOW_PLAYERS is set. The allow list is brought back to that setting on every start, so a change made here lasts only until then. To keep changes made here, remove ALLOW_PLAYERS.</p>{{end}}
 {{if .AllowOff}}<p class="note">The allow list is off, so anyone with the address can join.</p>
 <form class="row" method="post" action="/admin/allow-list"><input type="hidden" name="on" value="true"><button>Turn the allow list on</button></form>
-{{else}}<p>The allow list is on: only the players below, and the operators, can join.</p>
-<form class="row" method="post" action="/admin/allow-list" onsubmit="return confirm('Let anyone with the address join?')"><input type="hidden" name="on" value="false"><button class="danger">Turn the allow list off</button></form>{{end}}
-{{if .Bedrock}}<p><small>Bedrock players join through Floodgate, by their Xbox gamertag, and show here with a dot before it. To allow one, send <code>fwhitelist add &lt;gamertag&gt;</code> in the console.</small></p>{{end}}
-<table>{{range .Allowed}}<tr><td>{{.}}</td><td><form method="post" action="/admin/players/remove"><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form></td></tr>{{else}}<tr><td><small>Nobody yet.</small></td></tr>{{end}}</table>
-<form class="row" method="post" action="/admin/players/allow"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required><button>Allow</button></form>
+{{else}}<p>The allow list is on: only the players below, and the operators, can join.</p>{{end}}
+<table>{{range .Allowed}}<tr><td>{{.}}{{if eq (slice . 0 1) "."}}<span class="pill">Bedrock</span>{{end}}</td><td class="act"><form method="post" action="/admin/players/remove" onsubmit="return confirm('Take {{.}} off the allow list? They can no longer join.')"><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form></td></tr>{{else}}<tr><td><small>Nobody yet.</small></td></tr>{{end}}</table>
+<form class="row" method="post" action="/admin/players/allow"><input type="text" name="name" maxlength="16" placeholder="{{if .Bedrock}}Minecraft name or Xbox gamertag{{else}}Minecraft name{{end}}" required aria-label="Player name">
+{{if .Bedrock}}<select name="edition" aria-label="Edition"><option value="java">Java</option><option value="bedrock">Bedrock</option></select>{{end}}<button>Allow</button></form>
+{{if .Bedrock}}<p><small>Bedrock players (phones, tablets, consoles, Windows) are allowed by their Xbox gamertag. Ask them to try joining once first: the server can only allow a gamertag it has seen. They show here with a dot before the name.</small></p>{{end}}
+{{if not .AllowOff}}<form class="row" method="post" action="/admin/allow-list" onsubmit="return confirm('Let anyone with the address join?')"><input type="hidden" name="on" value="false"><button class="danger">Turn the allow list off</button></form>{{end}}
 
-<h2>Operators</h2>
-<table>{{range .Operators}}<tr><td>{{.}}</td><td><form method="post" action="/admin/players/deop"><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form></td></tr>{{else}}<tr><td><small>Nobody yet.</small></td></tr>{{end}}</table>
-<form class="row" method="post" action="/admin/players/op"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required><button>Make operator</button></form>
+<h2 id="operators">Operators</h2>
+<p><small>Operators can use every command in the game and are never put in a guest mode.</small></p>
+<table>{{range .Operators}}<tr><td>{{.}}</td><td class="act"><form method="post" action="/admin/players/deop" onsubmit="return confirm('Take operator rights from {{.}}?')"><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form></td></tr>{{else}}<tr><td><small>Nobody yet.</small></td></tr>{{end}}</table>
+<form class="row" method="post" action="/admin/players/op"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required aria-label="Player name"><button>Make operator</button></form>
 
 <h2 id="guests">Guests</h2>
 <p>A guest is anyone who is not an operator. {{if eq .GuestMode "adventure"}}Guests are in <b>adventure</b> mode: they walk around and use doors and buttons, and cannot break or place a block.{{else if eq .GuestMode "spectator"}}Guests are in <b>spectator</b> mode: they fly through the world and touch nothing.{{else}}Guest mode is <b>off</b>: a guest plays in the game's own mode, survival unless you changed it, and can break and place blocks.{{end}}</p>
@@ -690,45 +816,46 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 <small>It is set when a player joins, and now for everyone online. An operator is never changed.</small>
 <h3>Builders</h3>
 <p><small>Guests who may build while a guest mode is on: they are put in survival.</small></p>
-<table>{{range .Builders}}<tr><td>{{.}}</td><td><form method="post" action="/admin/players/unbuilder"><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form></td></tr>{{else}}<tr><td><small>Nobody yet.</small></td></tr>{{end}}</table>
-<form class="row" method="post" action="/admin/players/builder"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required><button>Let them build</button></form>
-<p><small>Online now: {{range $i, $n := .Online}}{{if $i}}, {{end}}{{$n}}{{else}}nobody{{end}}.</small></p>
+<table>{{range .Builders}}<tr><td>{{.}}</td><td class="act"><form method="post" action="/admin/players/unbuilder"><input type="hidden" name="name" value="{{.}}"><button>Remove</button></form></td></tr>{{else}}<tr><td><small>Nobody yet.</small></td></tr>{{end}}</table>
+<form class="row" method="post" action="/admin/players/builder"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required aria-label="Player name"><button>Let them build</button></form>
 
-<h2>Who has played</h2>
-<table><tr><th>Player</th><th>First seen</th><th>Last seen</th><th>Visits</th><th>Hours</th></tr>
-{{range .Played}}<tr><td>{{.Name}}{{if .Online}} <small>· online</small>{{end}}</td><td>{{.First.Format "2006-01-02"}}</td><td>{{.Last.Format "2006-01-02 15:04"}}</td><td>{{.Joins}}</td><td>{{printf "%.1f" .Hours}}</td></tr>
-{{else}}<tr><td colspan="5"><small>Nobody yet. Counted from the first join after this page was added.</small></td></tr>{{end}}</table>
+<h2 id="played">Who has played</h2>
+<div class="scroll"><table><tr><th>Player</th><th class="hide">First seen</th><th>Last seen</th><th class="hide">Visits</th><th>Hours</th></tr>
+{{range .Played}}<tr><td>{{.Name}}{{if .Online}}<span class="pill">online</span>{{end}}</td><td class="hide"><time datetime="{{iso .First}}" data-date>{{utc .First}}</time></td><td>{{if .Online}}now{{else}}<time datetime="{{iso .Last}}" data-ago>{{utc .Last}}</time>{{end}}</td><td class="hide">{{.Joins}}</td><td>{{printf "%.1f" .Hours}}</td></tr>
+{{else}}<tr><td colspan="5"><small>Nobody yet. Counted from the first join after this page was added.</small></td></tr>{{end}}</table></div>
 
 <h2 id="console">Console</h2>
-<form class="row" method="post" action="/admin/command"><input type="text" name="command" maxlength="256" placeholder="One command, such as: list" required><button>Send</button></form>
-<small>The server looks a name up with Mojang and answers here. <a href="/admin">Reload</a> to see newer lines.</small>
-<pre>{{range .Log}}{{.}}
+<form class="row" method="post" action="/admin/command"><input type="text" name="command" maxlength="256" placeholder="One command, such as: list" required aria-label="Command"><button>Send</button></form>
+<small>The server's newest lines, updated every few seconds.</small>
+<pre id="log" aria-live="polite">{{range .Log}}{{.}}
 {{else}}No lines yet.{{end}}</pre>
 
 <h2 id="backups">Backups</h2>
 {{with .Backups}}
-<p>{{if .Schedule}}A snapshot is taken every {{.Every}} while the server runs.{{else}}The schedule is off.{{end}} The newest {{.Keep}} are kept.
-Snapshots are on the same volume as the world: download one to keep a copy elsewhere.</p>
+<p>{{if .Schedule}}A snapshot is taken every {{every .Every}} while the server runs.{{else}}No snapshots are taken on a schedule.{{end}} The newest {{.Keep}} are kept.
+Snapshots are on the same disk as the world: download one now and then to keep a copy elsewhere.</p>
 {{if .Busy}}<p class="note">Now: {{.Busy}}.</p>{{end}}
 {{if .Note}}<p class="note">{{.Note}}</p>{{end}}
 {{if .Restore}}<p class="note">{{.Restore}}</p>{{end}}
-<table><tr><th>Snapshot</th><th>Size</th><th></th></tr>
-{{range .Snapshots}}<tr><td>{{.Name}}</td><td>{{size .Size}}</td><td>
-<a href="/admin/backups/{{.Name}}">Download</a>
-<form method="post" action="/admin/backups/{{.Name}}/restore" onsubmit="return confirm('Stop the server and restore this snapshot? Everyone playing is dropped.')"><button>Restore</button></form>
-<form method="post" action="/admin/backups/{{.Name}}/delete" onsubmit="return confirm('Delete this snapshot?')"><button class="danger">Delete</button></form>
-</td></tr>{{else}}<tr><td><small>None yet.</small></td></tr>{{end}}</table>
-<form class="row" method="post" action="/admin/backups/now"><button>Back up now</button></form>
-<form class="row" method="post" action="/admin/backups" enctype="multipart/form-data"><input type="file" name="snapshot" accept=".gz,.tgz,application/gzip" required><button>Upload</button></form>
+<div class="scroll"><table><tr><th>Taken</th><th class="hide">Size</th><th></th></tr>
+{{range $i, $s := .Snapshots}}<tr><td><time datetime="{{iso .Time}}" data-ago>{{utc .Time}}</time>{{if eq $i 0}}<span class="pill">newest</span>{{end}}<span class="sub">{{kind .Name}} · {{.Name}}</span></td><td class="hide">{{size .Size}}</td><td class="act">
+<a href="/admin/backups/{{.Name}}" download>Download</a>
+<form method="post" action="/admin/backups/{{.Name}}/restore" data-busy="Restoring…" onsubmit="return confirm('Put the world back to this snapshot?\n\nThe server stops, everyone playing is dropped, and it starts again in about a minute. The world as it is now is saved first, so this can be undone.')"><button>Restore</button></form>
+<form method="post" action="/admin/backups/{{.Name}}/delete" onsubmit="return confirm('Delete this snapshot for good?')"><button class="danger">Delete</button></form>
+</td></tr>{{else}}<tr><td><small>None yet.</small></td></tr>{{end}}</table></div>
+<form class="row" method="post" action="/admin/backups/now" data-busy="Starting…"><button>Back up now</button></form>
+<h3>Upload a snapshot</h3>
+<form class="row" method="post" action="/admin/backups" enctype="multipart/form-data" data-busy="Uploading… keep this page open"><input type="file" name="snapshot" accept=".gz,.tgz,application/gzip" required aria-label="Snapshot file"><button>Upload</button></form>
+<small>A <code>.tar.gz</code> of a server folder, up to 2 GiB. See <a href="#restore">How to restore</a>.</small>
 {{end}}
 
 <h2 id="restore">How to restore</h2>
 <p>There are two kinds of copy of this world. Pick the newest one from before whatever went wrong.</p>
 <h3>1. A snapshot on this page</h3>
 <ol>
-<li>Find the snapshot under <a href="#backups">Backups</a>. Its name is the time it was taken, in UTC: <code>20261216T120000Z</code> is 16 December 2026, 12:00 UTC.</li>
+<li>Find the snapshot under <a href="#backups">Backups</a> by when it was taken. Times are in your own time zone.</li>
 <li>Press <b>Restore</b> beside it. The server stops, which drops everyone playing.</li>
-<li>A snapshot of the world as it is now is taken first, named with <code>-before-restore</code>, so a restore can itself be undone the same way.</li>
+<li>The world as it is now is saved first, as a snapshot marked "Taken before a restore", so a restore can itself be undone the same way.</li>
 <li>The snapshot replaces the world and the server starts again, in about a minute. The control room says <code>restoring</code> meanwhile. If the snapshot cannot be put in place, the world from before is put back.</li>
 <li>The map draws the restored world again over the next few minutes.</li>
 </ol>
@@ -742,24 +869,26 @@ Snapshots are on the same volume as the world: download one to keep a copy elsew
 <li>Press <b>Restore</b> beside it.</li>
 </ol>
 <p><small>A Bedrock world, from a console or a phone, has to be converted to a Java world first.</small></p>
-</main></body></html>
+</main>` + adminScript + `</body></html>
 `))
 
 var signInPage = template.Must(template.New("signin").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Minecraft server admin</title>` + adminStyle + `</head><body><main>
+<header class="brand"><img src="/goat.svg" alt="Darkshift" width="30" height="31"><span>Control room · admin</span></header>
 <h1>Minecraft server admin</h1>
-{{if .}}<p class="note">{{.}}</p>{{end}}
-<form class="row" method="post" action="/admin/login"><input type="password" name="token" placeholder="The admin token" autocomplete="current-password" required autofocus><button>Sign in</button></form>
-<small>The token is the value of ADMIN_TOKEN.</small>
+{{if .}}<p class="note" role="alert">{{.}}</p>{{end}}
+<form class="row" method="post" action="/admin/login"><input type="password" name="token" placeholder="Admin password" aria-label="Admin password" autocomplete="current-password" required autofocus><button>Sign in</button></form>
+<small>The password set as this server's ADMIN_TOKEN in Infrared. <a href="/">Back to the control room</a></small>
 </main></body></html>
 `))
 
 var sorryPage = template.Must(template.New("sorry").Parse(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Minecraft server admin</title>` + adminStyle + `</head><body><main>
+<header class="brand"><img src="/goat.svg" alt="Darkshift" width="30" height="31"><span>Control room · admin</span></header>
 <h1>Minecraft server admin</h1>
-<p class="note">{{.}}</p>
-<p><a href="/admin">Back to the admin page</a></p>
+<p class="note" role="alert">{{.}}</p>
+<p><a href="/admin" onclick="if(history.length>1){history.back();return false}">Back to the admin page</a></p>
 </main></body></html>
 `))

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -289,12 +290,14 @@ func TestAdminPlayers(t *testing.T) {
 	if sent.Len() != 0 {
 		t.Fatalf("a bad name reached the server: %q", sent.String())
 	}
-	for _, action := range []string{"allow", "remove", "op", "deop"} {
-		if w := call(a, "POST", "/admin/players/"+action, url.Values{"name": {" Ada_2 "}}, "Bearer"); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/admin?after=1" {
+	for action, section := range map[string]string{"allow": "#players", "remove": "#players", "op": "#operators", "deop": "#operators"} {
+		if w := call(a, "POST", "/admin/players/"+action, url.Values{"name": {" Ada_2 "}}, "Bearer"); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/admin?after=1"+section {
 			t.Errorf("%s answered %d to %s", action, w.Code, w.Header().Get("Location"))
 		}
 	}
-	if got := sent.String(); got != "whitelist add Ada_2\nwhitelist remove Ada_2\nop Ada_2\ndeop Ada_2\n" {
+	got := strings.Split(strings.TrimSpace(sent.String()), "\n")
+	slices.Sort(got)
+	if strings.Join(got, ",") != "deop Ada_2,op Ada_2,whitelist add Ada_2,whitelist remove Ada_2" {
 		t.Fatalf("the server was sent %q", got)
 	}
 	// What was sent shows with the log lines, for the page.
