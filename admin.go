@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -68,6 +69,8 @@ func newAdmin(s *server, token string) *admin {
 	m.HandleFunc("GET /admin/backups/{name}", a.signedIn(a.download))
 	m.HandleFunc("POST /admin/backups/{name}/delete", a.signedIn(a.remove))
 	m.HandleFunc("POST /admin/backups/{name}/restore", a.signedIn(a.restore))
+	m.HandleFunc("POST /admin/upload/{id}", a.signedIn(a.part))
+	m.HandleFunc("POST /admin/upload/{id}/done", a.signedIn(a.partsDone))
 	return a
 }
 
@@ -649,6 +652,43 @@ func (a *admin) upload(w http.ResponseWriter, r *http.Request) {
 	a.answer(w, r, http.StatusCreated, "Uploaded. Restore it to put it in place.", name)
 }
 
+// part adds one part of an upload in parts: POST /admin/upload/<id>?offset=<n>
+// with up to 64 MB of the file as the body, offset 0 first and then the size
+// so far, which each answer gives. POST /admin/upload/<id>/done keeps it.
+func (a *admin) part(w http.ResponseWriter, r *http.Request) {
+	offset, err := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+	if err != nil || offset < 0 {
+		a.answer(w, r, http.StatusBadRequest, "Say where this part starts, as ?offset=<bytes so far>.")
+		return
+	}
+	size, err := a.s.backups.addPart(r.PathValue("id"), offset, http.MaxBytesReader(w, r.Body, maxPart))
+	var gap *errPartOffset
+	var tooBig *http.MaxBytesError
+	switch {
+	case errors.As(err, &gap):
+		a.answer(w, r, http.StatusConflict, sentence(err.Error()))
+	case errors.As(err, &tooBig) && tooBig.Limit == maxPart:
+		a.answer(w, r, http.StatusRequestEntityTooLarge, "One part is at most 64 MB.")
+	case err != nil:
+		a.problem(w, r, err)
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(struct {
+			OK   bool  `json:"ok"`
+			Size int64 `json:"size"`
+		}{true, size})
+	}
+}
+
+func (a *admin) partsDone(w http.ResponseWriter, r *http.Request) {
+	name, err := a.s.backups.finishParts(r.PathValue("id"))
+	if err != nil {
+		a.problem(w, r, err)
+		return
+	}
+	a.answer(w, r, http.StatusCreated, "Uploaded. Restore it to put it in place.", name)
+}
+
 // restore hands the snapshot to the supervisor and answers at once: the
 // phase is restoring until it is done, and how it went is on the page and in
 // /admin/backups.json.
@@ -774,6 +814,18 @@ function poll(){if(document.hidden)return;fetch('/admin/players.json',{headers:{
 if(pre&&p.log){var end=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-8;pre.textContent=p.log.length?p.log.join('\n'):'No lines yet.';if(end)pre.scrollTop=pre.scrollHeight;}
 if(online){var n=p.online||[];online.textContent=n.length?n.join(', '):'nobody';}}).catch(function(){});}
 setInterval(poll,5000);
+var up=document.querySelector('form[data-parts]');
+if(up&&window.fetch&&window.crypto&&crypto.getRandomValues)up.addEventListener('submit',function(e){
+var file=up.querySelector('input[type=file]').files[0],b=up.querySelector('button');if(!file)return;
+e.preventDefault();e.stopImmediatePropagation();
+var id=Array.prototype.map.call(crypto.getRandomValues(new Uint8Array(16)),function(x){return('0'+x.toString(16)).slice(-2)}).join(''),size=32<<20,at=0;
+function fail(why){b.disabled=false;b.textContent='Upload';alert('The upload stopped: '+why);}
+function next(){if(at>=file.size)return fetch('/admin/upload/'+id+'/done',{method:'POST',credentials:'same-origin'}).then(function(r){
+if(r.ok&&r.redirected){location.assign(r.url);return;}return r.text().then(function(t){document.open();document.write(t);document.close();});});
+b.textContent='Uploading… '+Math.floor(100*at/file.size)+'%, keep this page open';
+return fetch('/admin/upload/'+id+'?offset='+at,{method:'POST',body:file.slice(at,at+size),credentials:'same-origin',headers:{Accept:'application/json'}})
+.then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.error||r.status);at=j.size;return next();});});}
+b.disabled=true;next().catch(function(err){fail(err.message||err);});},true);
 })();
 </script>`
 
@@ -845,7 +897,7 @@ Snapshots are on the same disk as the world: download one now and then to keep a
 </td></tr>{{else}}<tr><td><small>None yet.</small></td></tr>{{end}}</table></div>
 <form class="row" method="post" action="/admin/backups/now" data-busy="Starting…"><button>Back up now</button></form>
 <h3>Upload a snapshot</h3>
-<form class="row" method="post" action="/admin/backups" enctype="multipart/form-data" data-busy="Uploading… keep this page open"><input type="file" name="snapshot" accept=".gz,.tgz,application/gzip" required aria-label="Snapshot file"><button>Upload</button></form>
+<form class="row" method="post" action="/admin/backups" enctype="multipart/form-data" data-parts data-busy="Uploading… keep this page open"><input type="file" name="snapshot" accept=".gz,.tgz,application/gzip" required aria-label="Snapshot file"><button>Upload</button></form>
 <small>A <code>.tar.gz</code> of a server folder, up to 2 GiB. See <a href="#restore">How to restore</a>.</small>
 {{end}}
 

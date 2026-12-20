@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -238,9 +239,17 @@ func (b *backups) freeName(suffix string) string {
 	}
 }
 
-// prune deletes the oldest snapshots beyond keep, sparing the named ones.
+// prune deletes the oldest snapshots beyond keep, sparing the named ones and
+// the newest taken before a restore, so the last restore can always be undone
+// however many snapshots the schedule has taken since.
 func (b *backups) prune(spare ...string) {
 	all := b.list()
+	for i := len(all) - 1; i >= 0; i-- {
+		if strings.Contains(all[i].Name, beforeRestore) {
+			spare = append(spare, all[i].Name)
+			break
+		}
+	}
 	over := len(all) - b.keep
 	for _, old := range all {
 		if over <= 0 {
@@ -344,6 +353,11 @@ func (b *backups) upload(body io.Reader) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return b.keepUpload(part)
+}
+
+// keepUpload names a whole upload as a snapshot once it reads as one.
+func (b *backups) keepUpload(part string) (string, error) {
 	if err := verifyArchive(part); err != nil {
 		return "", &badArchive{err}
 	}
@@ -351,6 +365,102 @@ func (b *backups) upload(body io.Reader) (string, error) {
 	defer b.state.Unlock()
 	name := b.freeName(uploaded)
 	return name, os.Rename(part, filepath.Join(b.dir, name))
+}
+
+// An upload in parts. The platform's edge refuses a request body over 100 MB,
+// so the admin page sends a larger snapshot as several requests, each adding
+// to a file named for an id the page chose, and then one that keeps it.
+var uploadID = regexp.MustCompile(`^[0-9a-f]{16,64}$`)
+
+const (
+	maxPart  = 64 << 20 // the most one request may add, well under the edge's limit
+	partsAge = time.Hour
+)
+
+// errPartOffset is a part that does not start where the upload so far ends.
+type errPartOffset struct{ have int64 }
+
+func (e *errPartOffset) Error() string {
+	return fmt.Sprintf("this part does not follow on: the upload so far has %d bytes", e.have)
+}
+
+func (b *backups) partPath(id string) string {
+	return filepath.Join(b.dir, "upload-"+id+".partial")
+}
+
+// addPart adds body to the upload id, starting at offset, which is 0 for the
+// first part and the size so far for every one after. It returns the size
+// after. An upload left unfinished for an hour is deleted when another starts.
+func (b *backups) addPart(id string, offset int64, body io.Reader) (int64, error) {
+	if !uploadID.MatchString(id) {
+		return 0, &badArchive{errors.New("the upload id is not one this server made room for")}
+	}
+	if err := os.MkdirAll(b.dir, 0o755); err != nil {
+		return 0, err
+	}
+	p := b.partPath(id)
+	flags := os.O_WRONLY | os.O_APPEND
+	if offset == 0 {
+		b.dropStaleParts(p)
+		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	}
+	f, err := os.OpenFile(p, flags, 0o644)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, &errPartOffset{0}
+		}
+		return 0, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return 0, err
+	}
+	if info.Size() != offset {
+		f.Close()
+		return 0, &errPartOffset{info.Size()}
+	}
+	room := int64(maxUpload) - offset
+	n, err := io.Copy(f, io.LimitReader(body, room+1))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && n > room {
+		os.Remove(p)
+		err = &http.MaxBytesError{Limit: maxUpload}
+	}
+	if err != nil {
+		return 0, err
+	}
+	return offset + n, nil
+}
+
+// finishParts keeps the upload id as a snapshot once it reads as one, and
+// deletes it when it does not.
+func (b *backups) finishParts(id string) (string, error) {
+	if !uploadID.MatchString(id) {
+		return "", os.ErrNotExist
+	}
+	p := b.partPath(id)
+	if _, err := os.Stat(p); err != nil {
+		return "", os.ErrNotExist
+	}
+	name, err := b.keepUpload(p)
+	if err != nil {
+		os.Remove(p)
+	}
+	return name, err
+}
+
+// dropStaleParts deletes the uploads in parts that nothing has added to for
+// an hour, other than keep.
+func (b *backups) dropStaleParts(keep string) {
+	parts, _ := filepath.Glob(filepath.Join(b.dir, "upload-*.partial"))
+	for _, p := range parts {
+		if info, err := os.Stat(p); err == nil && p != keep && b.now().Sub(info.ModTime()) > partsAge {
+			os.Remove(p)
+		}
+	}
 }
 
 // badArchive is a file that does not read as a snapshot.
