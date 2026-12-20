@@ -290,6 +290,7 @@ func TestSnapshotsAreNamedByStampAndTheOldestGo(t *testing.T) {
 		t.Fatalf("sparing the one to restore: %s", got)
 	}
 	// Two in the same second do not write over each other.
+	b.keep = 10
 	b.now = func() time.Time { return time.Date(2026, 12, 11, 15, 0, 0, 0, time.UTC) }
 	one, _ := b.take("", nil, "")
 	two, _ := b.take("", nil, "")
