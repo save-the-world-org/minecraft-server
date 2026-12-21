@@ -15,10 +15,14 @@ import (
 //
 //	[20:54:23 INFO]: BlueMap Status >
 //	 • 3 render-threads are running
+//
 //	 • map world is currently being updated
 //	 • progress: 36.883%
 //	 • remaining time: 4 hours
 //	 • updating region (8, 0)
+//
+// Paper's own lines can come between them, and the status has no last line:
+// it is whole a few seconds after its header.
 var (
 	mapHeader    = regexp.MustCompile(`^\[[0-9:]+ INFO\]: BlueMap Status >\s*$`)
 	mapThreads   = regexp.MustCompile(`([0-9]+) render-threads? (?:are|is) running`)
@@ -35,6 +39,7 @@ type mapProgress struct {
 	now     func() time.Time
 	asked   time.Time // when this process last asked
 	reading bool      // the lines of a status are coming
+	started time.Time // when its header came
 	cur     mapView   // the status being read
 	last    mapView   // the last whole status
 }
@@ -50,6 +55,9 @@ type mapView struct {
 	RegionZ   int       `json:"regionZ"`
 	At        time.Time `json:"at"`
 }
+
+// mapStatusTakes is how long after its header a status is taken as whole.
+const mapStatusTakes = 3 * time.Second
 
 func newMapProgress() *mapProgress { return &mapProgress{now: time.Now} }
 
@@ -67,8 +75,14 @@ func (m *mapProgress) read(line string) (quiet bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	ours := m.now().Sub(m.asked) < askedQuietFor
+	if m.reading && m.now().Sub(m.started) > mapStatusTakes {
+		m.finish()
+	}
 	if mapHeader.MatchString(line) {
-		m.reading, m.cur = true, mapView{}
+		if m.reading {
+			m.finish()
+		}
+		m.reading, m.cur, m.started = true, mapView{}, m.now()
 		return ours
 	}
 	if !m.reading {
@@ -80,7 +94,6 @@ func (m *mapProgress) read(line string) (quiet bool) {
 		return false
 	}
 	if strings.TrimSpace(line) == "" {
-		m.finish()
 		return ours
 	}
 	if r := mapThreads.FindStringSubmatch(line); r != nil {
@@ -113,8 +126,8 @@ func (m *mapProgress) finish() {
 func (m *mapProgress) view() *mapView {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.reading && m.now().Sub(m.asked) > 5*time.Second {
-		m.finish() // the status ended with the log, with no line after it
+	if m.reading && m.now().Sub(m.started) > mapStatusTakes {
+		m.finish()
 	}
 	if m.last.At.IsZero() || m.now().Sub(m.last.At) > 3*time.Minute {
 		return nil
