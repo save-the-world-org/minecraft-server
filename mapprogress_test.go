@@ -12,6 +12,7 @@ import (
 var blueMapStatus = []string{
 	"[20:54:23 INFO]: BlueMap Status >",
 	" ? 3 render-threads are running",
+	" ",
 	" ? map world is currently being updated",
 	" ? progress: 36.883%",
 	" ? remaining time: 4 hours",
@@ -38,6 +39,10 @@ func TestMapProgressReadsBlueMapsStatus(t *testing.T) {
 	if m.read("[20:54:24 INFO]: Done (53.589s)! For help, type \"help\"") {
 		t.Error("a line after the status was kept out of the console")
 	}
+	if m.view() != nil {
+		t.Fatal("a status shown before it is whole")
+	}
+	at = at.Add(mapStatusTakes + time.Second)
 	v := m.view()
 	if v == nil || v.Threads != 3 || !v.Drawing || v.Percent != 36.883 || v.Remaining != "4 hours" || v.Region != "8, -7" || v.RegionZ != -7 {
 		t.Fatalf("read as %+v", v)
@@ -48,7 +53,7 @@ func TestMapProgressReadsBlueMapsStatus(t *testing.T) {
 	if m.read(blueMapStatus[0]) || m.read(" • 1 render-thread is running") {
 		t.Error("a person's own bluemap was kept out of the console")
 	}
-	m.read("[20:55:23 INFO]: something else")
+	at = at.Add(mapStatusTakes + time.Second)
 	if v := m.view(); v.Drawing || v.Threads != 1 {
 		t.Fatalf("a map that is up to date read as %+v", v)
 	}
@@ -74,6 +79,7 @@ func TestTheAdminPageShowsHowFarTheMapIsDrawn(t *testing.T) {
 	for _, line := range blueMapStatus {
 		a.s.mapDrawn.read(line)
 	}
+	a.s.mapDrawn.started = a.s.mapDrawn.started.Add(-time.Minute)
 	page := call(a, "GET", "/admin", nil, "Bearer").Body.String()
 	for _, want := range []string{"Drawing: 36.9%, about 4 hours left.", `<progress id="map-bar" max="100" value="36.883">`, "3 drawing threads · now on region 8, -7"} {
 		if !strings.Contains(page, want) {
