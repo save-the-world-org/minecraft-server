@@ -355,6 +355,7 @@ type players struct {
 	GuestMode string   `json:"guestMode"`                // adventure, spectator, or "" for off
 	Builders  []string `json:"builders"`                 // guests who may build while a guest mode is on
 	Online    []string `json:"online"`
+	Map       *mapView `json:"map,omitempty"` // how far the web map is drawn, while it is on and the game runs
 	Log       []string `json:"log"`
 	detail    string
 }
@@ -375,8 +376,16 @@ func (a *admin) players() players {
 		Operators: append([]string{}, listedNames(filepath.Join(dir, "ops.json"))...),
 		AllowEnv:  env,
 		AllowOff:  propIs(filepath.Join(dir, "server.properties"), "white-list", "false"),
+		Map:       a.mapView(),
 		Log:       a.s.logs.tail(),
 	}
+}
+
+func (a *admin) mapView() *mapView {
+	if !a.s.webMap.on {
+		return nil
+	}
+	return a.s.mapDrawn.view()
 }
 
 // propIs says whether a server.properties file sets key to value.
@@ -866,6 +875,7 @@ ol li{margin:.4rem 0}
 td.act{text-align:right}td.act>*{margin:.15rem 0 .15rem .3rem}
 td.act a{display:inline-block;padding:.35rem .4rem}
 .done{background:var(--panel);border-left:3px solid var(--green);padding:.5rem .8rem;margin:.8rem 0}
+progress{width:100%;height:1rem;accent-color:var(--green)}
 .cost{background:var(--panel);border-left:3px solid var(--line, #888);padding:.5rem .8rem;margin:.8rem 0}.cost p{margin:.3rem 0}
 label{display:inline-flex;gap:.4rem;align-items:center}
 .summary{display:flex;flex-wrap:wrap;gap:.4rem 1.4rem;align-items:center;margin:.6rem 0}
@@ -892,7 +902,10 @@ var pre=document.getElementById('log'),online=document.getElementById('online');
 if(pre)pre.scrollTop=pre.scrollHeight;
 function poll(){if(document.hidden)return;fetch('/admin/players.json',{headers:{Accept:'application/json'},credentials:'same-origin'}).then(function(r){return r.ok?r.json():null}).then(function(p){if(!p)return;
 if(pre&&p.log){var end=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-8;pre.textContent=p.log.length?p.log.join('\n'):'No lines yet.';if(end)pre.scrollTop=pre.scrollHeight;}
-if(online){var n=p.online||[];online.textContent=n.length?n.join(', '):'nobody';}}).catch(function(){});}
+if(online){var n=p.online||[];online.textContent=n.length?n.join(', '):'nobody';}
+var mb=document.getElementById('map');if(mb){var m=p.map;mb.hidden=!m;if(m){var bar=document.getElementById('map-bar');bar.hidden=!m.drawing;bar.value=m.percent;
+document.getElementById('map-text').textContent=m.drawing?'Drawing: '+m.percent.toFixed(1)+'%'+(m.remaining?', about '+m.remaining+' left':'')+'.':'Up to date: it redraws what changes a little after the world is saved.';
+document.getElementById('map-detail').textContent=m.threads+' drawing thread'+(m.threads==1?'':'s')+(m.region?' · now on region '+m.region+', a 512-block square':'');}}}).catch(function(){});}
 setInterval(poll,5000);
 var up=document.querySelector('form[data-parts]');
 if(up&&window.fetch&&window.crypto&&crypto.getRandomValues)up.addEventListener('submit',function(e){
@@ -922,6 +935,10 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 {{with .Backups.Snapshots}}<span>Newest snapshot: <time datetime="{{iso (index . 0).Time}}" data-ago>{{utc (index . 0).Time}}</time></span>{{end}}
 <form method="post" action="/admin/logout" style="margin-left:auto"><button>Sign out</button></form></div>
 {{if not .Running}}<p class="note">The server takes commands only while it is running. The lists below are what is on the volume.</p>{{end}}
+<div id="map" class="cost"{{if not .Map}} hidden{{end}}><p><b>The map</b> · <a href="/map/">open it</a></p>
+<p id="map-text">{{with .Map}}{{if .Drawing}}Drawing: {{printf "%.1f" .Percent}}%{{with .Remaining}}, about {{.}} left{{end}}.{{else}}Up to date: it redraws what changes a little after the world is saved.{{end}}{{end}}</p>
+<progress id="map-bar" max="100" value="{{with .Map}}{{.Percent}}{{end}}"{{with .Map}}{{if not .Drawing}} hidden{{end}}{{end}}></progress>
+<p><small id="map-detail">{{with .Map}}{{.Threads}} drawing thread{{if ne .Threads 1}}s{{end}}{{with .Region}} · now on region {{.}}, a 512-block square{{end}}{{end}}</small></p></div>
 
 <h2 id="players">Allowed players</h2>
 {{if .AllowEnv}}<p class="note">ALLOW_PLAYERS is set. The allow list is brought back to that setting on every start, so a change made here lasts only until then. To keep changes made here, remove ALLOW_PLAYERS.</p>{{end}}

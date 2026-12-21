@@ -180,8 +180,13 @@ SHA-256 in `webmap.go` and puts in `plugins/`. The status page links to the map,
 - **Drawing a large world sooner.** One thread draws the map, so the game always comes first. To draw a large
   world the first time, give the environment more CPU for a few hours and set `WEB_MAP_THREADS` to one less
   than its CPUs; then set both back. What is drawn is kept on the volume, so a restart carries on.
-- **Snapshots leave the rendered map out.** After a restore the map is rendered again where the world
-  differs.
+- **Snapshots leave the rendered map out.** A restore deletes what BlueMap drew (`bluemap/web/maps`), and the
+  map of the restored world is drawn from nothing. BlueMap redraws a region only when the world's file is newer
+  than its drawing, and a restored world's files keep the times they were packed with, so the old drawing would
+  otherwise stay.
+- **How far it is.** While the map is on and the game runs, the server asks BlueMap every 30 seconds, and the
+  admin page shows the answer: a bar while it draws, the time BlueMap says is left, the threads and the region
+  (a 512-block square) it is on. `/admin/players.json` has it as `map`.
 
 **What it costs.** Measured on an Apple Silicon Mac on 2026-12-15, with the 2,150 MB heap a 3 GiB
 environment gets, one render thread, `WEB_MAP_RADIUS=256` and a town of 431,572 blocks built at the centre:

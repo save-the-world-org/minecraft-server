@@ -374,6 +374,8 @@ func TestRestoreStopsPaperReplacesTheWorldAndStartsItAgain(t *testing.T) {
 	}
 	write(t, s.serverDir, "world/level.dat", "two")
 	write(t, s.serverDir, "world/griefed", "x")
+	write(t, s.serverDir, "bluemap/web/maps/world/tiles/1/x0/z0.prbm", "the old world drawn")
+	write(t, s.serverDir, "bluemap/web/index.html", "BlueMap's web app")
 
 	if err := s.requestRestore("20200101T000000Z.tar.gz"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("restoring a snapshot that is not there: %v", err)
@@ -395,6 +397,10 @@ func TestRestoreStopsPaperReplacesTheWorldAndStartsItAgain(t *testing.T) {
 	}
 	if !exists(s.serverDir, "logs/latest.log") || exists(s.st.DataDir, "restore-aside") {
 		t.Error("the logs are gone, or the set-aside contents were left behind")
+	}
+	// BlueMap draws the restored world from nothing; its web app stays.
+	if exists(s.serverDir, "bluemap/web/maps") || !exists(s.serverDir, "bluemap/web/index.html") {
+		t.Error("the old world's map is still there, or BlueMap's web app went with it")
 	}
 	if got := notes(s); got != "start save-off save-all_flush save-on stop start" {
 		t.Errorf("Paper saw: %s", got)
