@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -66,6 +68,19 @@ func TestWebMapSettingsFromTheEnvironment(t *testing.T) {
 	t.Setenv("WEB_MAP_RADIUS", "-5")
 	if m := readWebMap("/data/runtime"); m.radius != 0 {
 		t.Fatalf("a radius below 0 read as %d", m.radius)
+	}
+}
+
+func TestWebMapRendersWithTheThreadsAskedFor(t *testing.T) {
+	for v, want := range map[string]int{"": 1, "3": 3, " 8 ": 8, "0": 1, "9": 1, "many": 1} {
+		t.Setenv("WEB_MAP_THREADS", v)
+		m := readWebMap("/data/runtime")
+		if m.threads != want {
+			t.Errorf("WEB_MAP_THREADS=%q read as %d, want %d", v, m.threads, want)
+		}
+		if line := fmt.Sprintf("render-thread-count: %d", want); !slices.Contains(m.settings()["core.conf"], line) {
+			t.Errorf("WEB_MAP_THREADS=%q: core.conf is %v", v, m.settings()["core.conf"])
+		}
 	}
 }
 
