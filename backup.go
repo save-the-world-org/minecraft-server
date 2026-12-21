@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -57,8 +58,9 @@ type backups struct {
 	serverDir string
 	dir       string        // where the snapshots are
 	aside     string        // where a restore sets the current contents aside
-	every     time.Duration // 0: no schedule
-	keep      int
+	every     time.Duration // 0: no schedule; read through settings()
+	keep      int           // read through settings()
+	kept      string        // the file the admin page's settings and the restored uploads are kept in
 	now       func() time.Time
 	free      func(dir string) (uint64, error)
 
@@ -69,18 +71,183 @@ type backups struct {
 	note    string    // how the last snapshot went
 	restore string    // how the last restore went
 	lastTry time.Time // when the schedule last tried
+	played  time.Time // when a player last joined or left, or the world was restored
+	set     bool      // the schedule was set on the admin page, over BACKUP_EVERY and BACKUP_KEEP
+	// restored is each uploaded snapshot restored, and when: once a scheduled
+	// snapshot is newer, the upload is only needed to go back to that moment.
+	restored map[string]time.Time
 }
 
 func newBackups(dataDir string, every time.Duration, keep int) *backups {
-	return &backups{
+	b := &backups{
 		serverDir: filepath.Join(dataDir, "server"),
 		dir:       filepath.Join(dataDir, "backups"),
 		aside:     filepath.Join(dataDir, "restore-aside"),
+		kept:      filepath.Join(dataDir, "backup-settings.json"),
 		every:     every,
 		keep:      keep,
 		now:       time.Now,
 		free:      freeBytes,
+		restored:  map[string]time.Time{},
 	}
+	b.load()
+	return b
+}
+
+// The schedules the admin page offers, and the most snapshots it keeps.
+var (
+	pageEvery = []time.Duration{0, 6 * time.Hour, 12 * time.Hour, 24 * time.Hour}
+	pageKeep  = 10
+)
+
+// keptSettings is backup-settings.json on the volume.
+type keptSettings struct {
+	Every    *string              `json:"every,omitempty"` // set on the page: a Go duration, "0" for off
+	Keep     *int                 `json:"keep,omitempty"`
+	Restored map[string]time.Time `json:"restored,omitempty"`
+}
+
+func (b *backups) load() {
+	raw, err := os.ReadFile(b.kept)
+	if err != nil {
+		return
+	}
+	var k keptSettings
+	if json.Unmarshal(raw, &k) != nil {
+		return
+	}
+	if k.Every != nil && k.Keep != nil {
+		if d, err := time.ParseDuration(*k.Every); err == nil && slices.Contains(pageEvery, d) && *k.Keep >= 1 && *k.Keep <= pageKeep {
+			b.every, b.keep, b.set = d, *k.Keep, true
+		}
+	}
+	for name, at := range k.Restored {
+		if snapshotName.MatchString(name) {
+			b.restored[name] = at
+		}
+	}
+}
+
+// save writes the settings; the caller holds b.state.
+func (b *backups) save() error {
+	k := keptSettings{Restored: b.restored}
+	if b.set {
+		every := b.every.String()
+		k.Every, k.Keep = &every, &b.keep
+	}
+	raw, err := json.Marshal(k)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(b.kept, append(raw, '\n'), 0o644)
+}
+
+// settings is how often a snapshot is taken (0 for never) and how many stay.
+func (b *backups) settings() (time.Duration, int) {
+	b.state.Lock()
+	defer b.state.Unlock()
+	return b.every, b.keep
+}
+
+var errBackupSettings = errors.New("snapshots are taken every 6, 12 or 24 hours or not at all, and 1 to 10 are kept")
+
+// setSettings keeps the schedule chosen on the admin page, over BACKUP_EVERY
+// and BACKUP_KEEP, and prunes to the new number.
+func (b *backups) setSettings(every time.Duration, keep int) error {
+	if !slices.Contains(pageEvery, every) || keep < 1 || keep > pageKeep {
+		return errBackupSettings
+	}
+	b.state.Lock()
+	b.every, b.keep, b.set = every, keep, true
+	err := b.save()
+	b.state.Unlock()
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.prune()
+	b.mu.Unlock()
+	return nil
+}
+
+// markPlayed says the world may have changed: a player came or went, or a
+// restore put another world in place.
+func (b *backups) markPlayed() {
+	b.state.Lock()
+	b.played = b.now()
+	b.state.Unlock()
+}
+
+// idle says whether nobody has played since the newest snapshot, so another
+// would hold the same world. With no snapshot yet it is never idle.
+func (b *backups) idle(online bool) bool {
+	newest := b.newestTaken()
+	if online || newest.IsZero() {
+		return false
+	}
+	b.state.Lock()
+	defer b.state.Unlock()
+	return !b.played.After(newest)
+}
+
+// markRestored records that the uploaded snapshot name is now the world.
+func (b *backups) markRestored(name string) {
+	if !strings.Contains(name, uploaded) {
+		return
+	}
+	b.state.Lock()
+	defer b.state.Unlock()
+	b.restored[name] = b.now().UTC()
+	if err := b.save(); err != nil {
+		log.Printf("backups: %v", err)
+	}
+}
+
+// covered is each uploaded snapshot that was restored and has a scheduled
+// snapshot newer than its restore: the world it brought is in that one too.
+func (b *backups) covered() []snapshotInfo {
+	all := b.list()
+	b.state.Lock()
+	defer b.state.Unlock()
+	var out []snapshotInfo
+	for _, s := range all {
+		at, ok := b.restored[s.Name]
+		if !ok {
+			continue
+		}
+		if slices.ContainsFunc(all, func(o snapshotInfo) bool {
+			return !strings.Contains(o.Name, "-") && o.Time.After(at)
+		}) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// tidy deletes the covered uploads and returns how many and how many bytes.
+func (b *backups) tidy() (int, int64, error) {
+	if !b.mu.TryLock() {
+		return 0, 0, errBusy
+	}
+	defer b.mu.Unlock()
+	var n int
+	var bytes int64
+	for _, s := range b.covered() {
+		if err := os.Remove(filepath.Join(b.dir, s.Name)); err != nil {
+			return n, bytes, err
+		}
+		n++
+		bytes += s.Size
+	}
+	b.state.Lock()
+	for name := range b.restored {
+		if _, err := os.Lstat(filepath.Join(b.dir, name)); err != nil {
+			delete(b.restored, name)
+		}
+	}
+	err := b.save()
+	b.state.Unlock()
+	return n, bytes, err
 }
 
 // backupEvery reads BACKUP_EVERY: a Go duration, 6h when unset or unreadable,
@@ -244,13 +411,14 @@ func (b *backups) freeName(suffix string) string {
 // however many snapshots the schedule has taken since.
 func (b *backups) prune(spare ...string) {
 	all := b.list()
+	_, keep := b.settings()
 	for i := len(all) - 1; i >= 0; i-- {
 		if strings.Contains(all[i].Name, beforeRestore) {
 			spare = append(spare, all[i].Name)
 			break
 		}
 	}
-	over := len(all) - b.keep
+	over := len(all) - keep
 	for _, old := range all {
 		if over <= 0 {
 			break
@@ -276,17 +444,18 @@ func (b *backups) clean() {
 // due says whether the schedule should take a snapshot now: the newest one is
 // older than the interval, or there is none, and the last try is that old too.
 func (b *backups) due(now time.Time) bool {
-	if b.every <= 0 {
+	every, _ := b.settings()
+	if every <= 0 {
 		return false
 	}
 	b.state.Lock()
 	tried := b.lastTry
 	b.state.Unlock()
-	if !tried.IsZero() && now.Sub(tried) < b.every {
+	if !tried.IsZero() && now.Sub(tried) < every {
 		return false
 	}
 	newest := b.newestTaken()
-	return newest.IsZero() || now.Sub(newest) >= b.every
+	return newest.IsZero() || now.Sub(newest) >= every
 }
 
 func (b *backups) setNote(format string, args ...any) {
@@ -320,9 +489,10 @@ type backupView struct {
 }
 
 func (b *backups) view() backupView {
-	v := backupView{Schedule: b.every > 0}
+	every, _ := b.settings()
+	v := backupView{Schedule: every > 0}
 	if v.Schedule {
-		v.Every = b.every.String()
+		v.Every = every.String()
 	}
 	if at := b.newestTaken(); !at.IsZero() {
 		v.Newest = &at

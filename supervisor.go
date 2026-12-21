@@ -271,6 +271,11 @@ func (s *server) start() (*child, error) {
 			if !s.stats.read(line) {
 				s.logs.add(line)
 			}
+			// A player coming or going may change the world: the next
+			// scheduled snapshot is needed.
+			if cameOrWent.MatchString(line) {
+				s.backups.markPlayed()
+			}
 			// A guest who joins is put in the mode the admin page set.
 			for _, c := range s.guests.saw(line, listedNames(filepath.Join(s.serverDir, "ops.json"))) {
 				s.console.send(c)
@@ -378,20 +383,29 @@ func (s *server) quiesce() (func(), error) {
 }
 
 // schedule takes a snapshot of the running server whenever the newest one is
-// older than BACKUP_EVERY.
+// older than the schedule (BACKUP_EVERY, or what the admin page set), unless
+// nobody has played since it: an idle world needs no second copy, and every
+// snapshot is copied again by Infrared's copies of the volume.
 func (s *server) schedule(ctx context.Context) {
 	b := s.backups
-	if b.every <= 0 {
-		return
-	}
-	tick := min(max(b.every/10, time.Second), time.Minute)
 	for {
+		tick := time.Minute
+		if every, _ := b.settings(); every > 0 {
+			tick = min(max(every/10, time.Second), time.Minute)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(tick):
 		}
 		if phase, _ := s.st.get(); phase != "running" || !b.due(b.now()) {
+			continue
+		}
+		if _, _, online := s.guests.view(); b.idle(len(online) > 0) {
+			b.state.Lock()
+			b.lastTry = b.now()
+			b.state.Unlock()
+			b.setNote("no snapshot needed: nobody has played since the newest one")
 			continue
 		}
 		take, err := s.snapshotStart()
@@ -463,5 +477,7 @@ func (s *server) restore(c *child, name string) (stopped bool) {
 		return true
 	}
 	b.setRestore("%s restored%s", name, without)
+	b.markRestored(name)
+	b.markPlayed() // another world: the next scheduled snapshot is needed
 	return true
 }
