@@ -69,6 +69,8 @@ func newAdmin(s *server, token string) *admin {
 	m.HandleFunc("GET /admin/backups/{name}", a.signedIn(a.download))
 	m.HandleFunc("POST /admin/backups/{name}/delete", a.signedIn(a.remove))
 	m.HandleFunc("POST /admin/backups/{name}/restore", a.signedIn(a.restore))
+	m.HandleFunc("POST /admin/backups/settings", a.signedIn(a.backupSettings))
+	m.HandleFunc("POST /admin/backups/tidy", a.signedIn(a.tidy))
 	m.HandleFunc("POST /admin/upload/{id}", a.signedIn(a.part))
 	m.HandleFunc("POST /admin/upload/{id}/done", a.signedIn(a.partsDone))
 	return a
@@ -529,19 +531,84 @@ type backupList struct {
 	Note      string         `json:"note,omitempty"`
 	Restore   string         `json:"restore,omitempty"`
 	Snapshots []snapshotInfo `json:"snapshots"` // newest first
+	Set       bool           `json:"setOnPage"` // the schedule was chosen on this page
+	Covered   []snapshotInfo `json:"covered,omitempty"`
+	DiskUsed  int64          `json:"diskUsedBytes"`
+	Copies    copyCost       `json:"infraredCopies"`
+}
+
+// Infrared copies the server's volume on its own schedule, set in the
+// Product (every 6 hours, kept 7 days), at the hosted plane's proposed price
+// of $0.10 a GiB a month with a $5 minimum, not charged yet. Each copy is the
+// whole volume, snapshots included, so what this page keeps is copied again
+// in every one.
+const (
+	copiesKept     = 28 // 7 days of copies every 6 hours
+	copyPricePerGi = 0.10
+	copyMinimum    = 5.0
+)
+
+type copyCost struct {
+	Count   int     `json:"count"`
+	Bytes   int64   `json:"bytes"`   // the most they hold: the volume as used now, each time
+	Dollars float64 `json:"dollars"` // a month, at the proposed price
+}
+
+func costOfCopies(used int64) copyCost {
+	c := copyCost{Count: copiesKept, Bytes: used * copiesKept}
+	c.Dollars = max(copyMinimum, float64(c.Bytes)/(1<<30)*copyPricePerGi)
+	return c
 }
 
 func (a *admin) backupList() backupList {
 	b := a.s.backups
-	out := backupList{Schedule: b.every > 0, Keep: b.keep, Snapshots: append([]snapshotInfo{}, b.list()...)}
+	every, keep := b.settings()
+	out := backupList{Schedule: every > 0, Keep: keep, Snapshots: append([]snapshotInfo{}, b.list()...)}
 	if out.Schedule {
-		out.Every = b.every.String()
+		out.Every = every.String()
 	}
 	slices.Reverse(out.Snapshots)
+	out.Covered = b.covered()
+	out.DiskUsed = a.s.stats.view().DiskUsed
+	out.Copies = costOfCopies(out.DiskUsed)
 	b.state.Lock()
-	out.Busy, out.Note, out.Restore = b.busy, b.note, b.restore
+	out.Busy, out.Note, out.Restore, out.Set = b.busy, b.note, b.restore, b.set
 	b.state.Unlock()
 	return out
+}
+
+// backupSettings sets how often a snapshot is taken and how many stay, from
+// the page: every (6h, 12h, 24h or off) and keep (1 to 10).
+func (a *admin) backupSettings(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	every, err := time.ParseDuration(r.FormValue("every"))
+	if r.FormValue("every") == "off" {
+		every, err = 0, nil
+	}
+	keep, kerr := strconv.Atoi(r.FormValue("keep"))
+	if err != nil || kerr != nil {
+		a.answer(w, r, http.StatusBadRequest, sentence(errBackupSettings.Error()))
+		return
+	}
+	if err := a.s.backups.setSettings(every, keep); err != nil {
+		a.problem(w, r, err)
+		return
+	}
+	msg := fmt.Sprintf("Saved: a snapshot every %s, and the newest %d kept.", everyText(every.String()), keep)
+	if every == 0 {
+		msg = fmt.Sprintf("Saved: no snapshots on a schedule, and the newest %d kept.", keep)
+	}
+	a.answer(w, r, http.StatusOK, msg)
+}
+
+// tidy deletes the uploads a newer scheduled snapshot already holds.
+func (a *admin) tidy(w http.ResponseWriter, r *http.Request) {
+	n, bytes, err := a.s.backups.tidy()
+	if err != nil {
+		a.problem(w, r, err)
+		return
+	}
+	a.answer(w, r, http.StatusOK, fmt.Sprintf("Deleted %d upload%s, %.0f MB.", n, map[bool]string{true: "", false: "s"}[n == 1], float64(bytes)/(1<<20)))
 }
 
 func (a *admin) backupsJSON(w http.ResponseWriter, r *http.Request) { writeJSON(w, a.backupList()) }
@@ -555,6 +622,8 @@ func (a *admin) problem(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		a.answer(w, r, http.StatusNotFound, "There is no such snapshot.")
+	case errors.Is(err, errBackupSettings):
+		a.answer(w, r, http.StatusBadRequest, sentence(err.Error()))
 	case errors.Is(err, errBusy), errors.As(err, &phase):
 		a.answer(w, r, http.StatusConflict, sentence(err.Error()))
 	case errors.As(err, &tooBig):
@@ -730,6 +799,15 @@ func (a *admin) page(w http.ResponseWriter, r *http.Request) {
 }
 
 var adminFuncs = template.FuncMap{
+	"gb":      func(n int64) string { return fmt.Sprintf("%.1f GB", float64(n)/(1<<30)) },
+	"dollars": func(d float64) string { return fmt.Sprintf("$%.0f", d) },
+	"seq": func(from, to int) []int {
+		var out []int
+		for i := from; i <= to; i++ {
+			out = append(out, i)
+		}
+		return out
+	},
 	"size": func(n int64) string {
 		if n < 1<<20 {
 			return fmt.Sprintf("%.0f kB", float64(n)/(1<<10))
@@ -788,6 +866,8 @@ ol li{margin:.4rem 0}
 td.act{text-align:right}td.act>*{margin:.15rem 0 .15rem .3rem}
 td.act a{display:inline-block;padding:.35rem .4rem}
 .done{background:var(--panel);border-left:3px solid var(--green);padding:.5rem .8rem;margin:.8rem 0}
+.cost{background:var(--panel);border-left:3px solid var(--line, #888);padding:.5rem .8rem;margin:.8rem 0}.cost p{margin:.3rem 0}
+label{display:inline-flex;gap:.4rem;align-items:center}
 .summary{display:flex;flex-wrap:wrap;gap:.4rem 1.4rem;align-items:center;margin:.6rem 0}
 .pill{display:inline-block;padding:0 .5rem;border-radius:1rem;background:var(--teal);font-size:.75rem;margin-left:.4rem;vertical-align:middle}
 .sub{display:block;font-size:.75rem;color:var(--muted);overflow-wrap:anywhere}
@@ -884,8 +964,13 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 
 <h2 id="backups">Backups</h2>
 {{with .Backups}}
-<p>{{if .Schedule}}A snapshot is taken every {{every .Every}} while the server runs.{{else}}No snapshots are taken on a schedule.{{end}} The newest {{.Keep}} are kept.
-Snapshots are on the same disk as the world: download one now and then to keep a copy elsewhere.</p>
+<p>{{if .Schedule}}A snapshot is taken every {{every .Every}} while the server runs, unless nobody has played since the last one.{{else}}No snapshots are taken on a schedule.{{end}} The newest {{.Keep}} are kept.</p>
+<form class="row" method="post" action="/admin/backups/settings" data-busy="Saving…"><label>Take one <select name="every" aria-label="How often">
+<option value="6h0m0s"{{if eq .Every "6h0m0s"}} selected{{end}}>every 6 hours</option><option value="12h0m0s"{{if eq .Every "12h0m0s"}} selected{{end}}>every 12 hours</option><option value="24h0m0s"{{if eq .Every "24h0m0s"}} selected{{end}}>once a day</option><option value="off"{{if not .Schedule}} selected{{end}}>never, only by hand</option></select></label>
+<label>and keep <select name="keep" aria-label="How many to keep">{{range $n := seq 1 10}}<option{{if eq $n $.Backups.Keep}} selected{{end}}>{{$n}}</option>{{end}}</select></label><button>Save</button></form>
+{{if not .Set}}<p><small>These come from BACKUP_EVERY and BACKUP_KEEP until you save here; after that this page decides.</small></p>{{end}}
+<div class="cost"><p><b>What backups cost.</b> This server's disk holds {{gb .DiskUsed}}: the world and the snapshots below. Infrared also copies the whole disk every 6 hours and keeps 7 days of copies, {{.Copies.Count}} in all, so each snapshot here is stored again in every copy. At Infrared's proposed price of $0.10 a GB a month that is up to about <b>{{dollars .Copies.Dollars}} a month</b> ($5 at least; not charged yet).</p>
+<p><small>To keep it low: keep fewer snapshots here, delete uploads once they are covered, and keep your own copies off the server. Snapshots are skipped while nobody plays, so an idle world costs the least.</small></p></div>
 {{if .Busy}}<p class="note">Now: {{.Busy}}.</p>{{end}}
 {{if .Note}}<p class="note">{{.Note}}</p>{{end}}
 {{if .Restore}}<p class="note">{{.Restore}}</p>{{end}}
@@ -896,6 +981,9 @@ Snapshots are on the same disk as the world: download one now and then to keep a
 <form method="post" action="/admin/backups/{{.Name}}/delete" onsubmit="return confirm('Delete this snapshot for good?')"><button class="danger">Delete</button></form>
 </td></tr>{{else}}<tr><td><small>None yet.</small></td></tr>{{end}}</table></div>
 <form class="row" method="post" action="/admin/backups/now" data-busy="Starting…"><button>Back up now</button></form>
+{{with .Covered}}<p class="note">{{len .}} uploaded snapshot{{if gt (len .) 1}}s are{{else}} is{{end}} already in a newer snapshot: {{range $i, $s := .}}{{if $i}}, {{end}}{{$s.Name}} ({{size $s.Size}}){{end}}. You only need {{if gt (len .) 1}}them{{else}}it{{end}} to go back to the moment {{if gt (len .) 1}}they were{{else}}it was{{end}} restored.</p>
+<form class="row" method="post" action="/admin/backups/tidy" data-busy="Deleting…" onsubmit="return confirm('Delete the uploads a newer snapshot already holds?')"><button class="danger">Delete covered uploads</button></form>{{end}}
+<p><small><b>Keep your own copy.</b> Download the newest snapshot now and then and put it somewhere you trust, such as Google Drive or a USB drive. A copy you hold costs nothing here, and survives anything that happens to this server.</small></p>
 <h3>Upload a snapshot</h3>
 <form class="row" method="post" action="/admin/backups" enctype="multipart/form-data" data-parts data-busy="Uploading… keep this page open"><input type="file" name="snapshot" accept=".gz,.tgz,application/gzip" required aria-label="Snapshot file"><button>Upload</button></form>
 <small>A <code>.tar.gz</code> of a server folder, up to 2 GiB. See <a href="#restore">How to restore</a>.</small>
