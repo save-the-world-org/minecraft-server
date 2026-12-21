@@ -27,9 +27,12 @@ func TestMapProgressReadsBlueMapsStatus(t *testing.T) {
 		t.Fatal("a status before BlueMap said anything")
 	}
 	m.ask()
-	for _, line := range blueMapStatus {
+	for i, line := range blueMapStatus {
 		if !m.read(line) {
 			t.Errorf("%q, an answer to this process, would show in the console", line)
+		}
+		if i == 1 && m.read("[20:54:23 INFO]: TPS from last 1m, 5m, 15m: 20.0, 20.0, 20.0") {
+			t.Error("Paper's own line between BlueMap's was taken as BlueMap's")
 		}
 	}
 	if m.read("[20:54:24 INFO]: Done (53.589s)! For help, type \"help\"") {
