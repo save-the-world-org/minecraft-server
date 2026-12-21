@@ -25,6 +25,7 @@ type server struct {
 	bedrock   bedrock
 	guests    *guests
 	stats     *stats
+	mapDrawn  *mapProgress
 
 	command  func() *exec.Cmd // the Paper process to start; a test puts its own here
 	restores chan string      // a snapshot's name, for the supervisor to restore
@@ -50,6 +51,7 @@ func newServer(st *status, every time.Duration, keep int) *server {
 		backups:   newBackups(st.DataDir, every, keep),
 		guests:    newGuests(filepath.Join(st.DataDir, "guests.json")),
 		stats:     newStats(filepath.Join(st.DataDir, "stats.json")),
+		mapDrawn:  newMapProgress(),
 		restores:  make(chan string),
 		// Paper saves the world on stop. Kubernetes gives a pod 30 seconds.
 		stopWait: 25 * time.Second,
@@ -268,7 +270,11 @@ func (s *server) start() (*child, error) {
 			line := sc.Text()
 			fmt.Println(line)
 			line = ansi.ReplaceAllString(line, "")
-			if !s.stats.read(line) {
+			quiet := s.stats.read(line)
+			if s.mapDrawn.read(line) {
+				quiet = true
+			}
+			if !quiet {
 				s.logs.add(line)
 			}
 			// A player coming or going may change the world: the next
@@ -294,6 +300,7 @@ func (s *server) start() (*child, error) {
 		s.console.detach()
 		s.guests.nobody()
 		s.stats.gone()
+		s.mapDrawn.gone()
 		c.err = cmd.Wait()
 		close(c.exited)
 	}()
@@ -475,6 +482,11 @@ func (s *server) restore(c *child, name string) (stopped bool) {
 	if err := restoreInto(s.serverDir, b.aside, src); err != nil {
 		b.setRestore("%s was not restored, and the earlier contents are back: %v", name, err)
 		return true
+	}
+	// Another world: what BlueMap drew of the old one goes, and it draws
+	// this one from nothing when Paper starts.
+	if err := forgetMap(s.serverDir); err != nil {
+		without += fmt.Sprintf(", but the old world's map could not be deleted (%v)", err)
 	}
 	b.setRestore("%s restored%s", name, without)
 	b.markRestored(name)

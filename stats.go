@@ -338,7 +338,8 @@ func (s *stats) players() []playerRow {
 }
 
 // sample keeps the stats current until ctx ends: the uptime every minute,
-// tps and mspt every 30 seconds while the game runs, the container every 15
+// tps and mspt (and how far the map is drawn, when it is on) every 30
+// seconds while the game runs, the container every 15
 // seconds and the world's size every 10 minutes.
 func (srv *server) sample(ctx context.Context) {
 	s := srv.stats
@@ -353,6 +354,10 @@ func (srv *server) sample(ctx context.Context) {
 			s.mu.Unlock()
 			srv.console.sendQuiet("tps")
 			srv.console.sendQuiet("mspt")
+			if srv.webMap.on {
+				srv.mapDrawn.ask()
+				srv.console.sendQuiet("bluemap")
+			}
 		}
 		if n%4 == 0 {
 			s.minute(running)
