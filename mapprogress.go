@@ -74,8 +74,9 @@ func (m *mapProgress) read(line string) (quiet bool) {
 	if !m.reading {
 		return false
 	}
+	// Paper's own lines, such as the answer to tps asked at the same moment,
+	// come between BlueMap's: they are not part of the status, nor its end.
 	if strings.HasPrefix(line, "[") || strings.HasPrefix(line, ">") {
-		m.finish()
 		return false
 	}
 	if strings.TrimSpace(line) == "" {
