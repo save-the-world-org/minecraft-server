@@ -177,6 +177,9 @@ SHA-256 in `webmap.go` and puts in `plugins/`. The status page links to the map,
 - **The settings are written on every start**, at the end of BlueMap's files in `plugins/BlueMap/`, after a
   line that says so: `core.conf`, `webserver.conf`, `plugin.conf` and `maps/world.conf`. What stands above
   that line is kept. Every `plugins/bluemap-*.jar` is the server's to put there and to remove.
+- **Drawing a large world sooner.** One thread draws the map, so the game always comes first. To draw a large
+  world the first time, give the environment more CPU for a few hours and set `WEB_MAP_THREADS` to one less
+  than its CPUs; then set both back. What is drawn is kept on the volume, so a restart carries on.
 - **Snapshots leave the rendered map out.** After a restore the map is rendered again where the world
   differs.
 
@@ -255,6 +258,7 @@ secure will not keep it. The bearer header works everywhere.
 | `WEB_MAP` | `false` | `true` turns on the 3D map at `/map/`. It accepts BlueMap's download of Minecraft's client file from Mojang, under Minecraft's EULA. See [Web map](#web-map). |
 | `WEB_MAP_RADIUS` | `0` | How many blocks from the centre the map renders, in each direction. `0` is no limit. |
 | `WEB_MAP_X`, `WEB_MAP_Z` | `0`, `0` | The centre of the rendered square, and where the map opens. |
+| `WEB_MAP_THREADS` | `1` | How many threads draw the map at once, 1 to 8. Give the environment a CPU for each, plus one for the game, and set it back to 1 once a large world is drawn. |
 | `ALLOW_PLAYERS` | not set | Minecraft names, separated by commas: the server's allow list is brought to exactly these on every start. Not set, the allow list is left as it is, which is what the admin page needs. Set and empty, nobody is allowed. |
 | `OP_PLAYERS` | none | Minecraft names made operators on every start. Nobody is removed. |
 | `PROXY_PROTOCOL` | `false` | `true` makes the game port read the PROXY protocol, so the server sees each player's own address behind Infrared's network service. Set it together with `proxyProtocol: true` on the zone's TCP port: with one and not the other, nobody can connect. |

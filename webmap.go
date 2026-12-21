@@ -36,14 +36,28 @@ type webMap struct {
 	radius int    // blocks around x, z that are rendered; 0 for the whole world
 	x, z   int    // the centre of the rendered square
 	jar    string // the checked jar, kept beside Paper's
+	// threads render at once, 1 to maxMapThreads. One unless asked: the
+	// server has little CPU, and the game's main thread comes first. More
+	// draws a large world sooner, on an environment given a CPU for each.
+	threads int
 }
 
-// readWebMap reads WEB_MAP, WEB_MAP_RADIUS, WEB_MAP_X and WEB_MAP_Z. The map
-// is on only for WEB_MAP=true.
+const maxMapThreads = 8
+
+// readWebMap reads WEB_MAP, WEB_MAP_RADIUS, WEB_MAP_X, WEB_MAP_Z and
+// WEB_MAP_THREADS. The map is on only for WEB_MAP=true.
 func readWebMap(runtimeDir string) webMap {
 	m := webMap{on: os.Getenv("WEB_MAP") == "true", jar: filepath.Join(runtimeDir, bluemapJar.name)}
 	m.radius = max(mapNumber("WEB_MAP_RADIUS"), 0)
 	m.x, m.z = mapNumber("WEB_MAP_X"), mapNumber("WEB_MAP_Z")
+	m.threads = 1
+	if v := strings.TrimSpace(os.Getenv("WEB_MAP_THREADS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= maxMapThreads {
+			m.threads = n
+		} else {
+			log.Printf("WEB_MAP_THREADS=%q is not 1 to %d: using 1", v, maxMapThreads)
+		}
+	}
 	return m
 }
 
@@ -123,9 +137,7 @@ func (m webMap) settings() map[string][]string {
 	return map[string][]string{
 		// accept-download lets BlueMap fetch Minecraft's client file from
 		// Mojang for the textures: WEB_MAP=true is the operator saying yes.
-		// One render thread: the server has little CPU, and the game's main
-		// thread comes first.
-		"core.conf":      {"accept-download: true", "render-thread-count: 1"},
+		"core.conf":      {"accept-download: true", fmt.Sprintf("render-thread-count: %d", max(m.threads, 1))},
 		"webserver.conf": {"enabled: true", `ip: "127.0.0.1"`, "port: 8100"},
 		// The map is open to anyone with the address: it does not say where
 		// the players are.
