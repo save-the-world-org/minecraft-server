@@ -30,7 +30,9 @@ const (
 	maxSessions   = 64
 	wrongTries    = 5
 	lockout       = time.Minute
-	maxCommand    = 256
+	// The longest command Minecraft takes: a setblock of a chest with its
+	// items, from the API, is longer than a line anyone types.
+	maxCommand = 32500
 )
 
 // admin serves /admin: the allow list, the operators, a one-line console and
@@ -485,7 +487,7 @@ func (a *admin) guestMode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *admin) command(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	r.Body = http.MaxBytesReader(w, r.Body, 256<<10) // a long command, form-encoded
 	line, err := consoleLine(r.PostFormValue("command"))
 	if err != nil {
 		a.answer(w, r, http.StatusBadRequest, err.Error())
@@ -982,7 +984,7 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 {{else}}<tr><td colspan="5"><small>Nobody yet. Counted from the first join after this page was added.</small></td></tr>{{end}}</table></div>
 
 <h2 id="console">Console</h2>
-<form class="row" method="post" action="/admin/command"><input type="text" name="command" maxlength="256" placeholder="One command, such as: list" required aria-label="Command"><button>Send</button></form>
+<form class="row" method="post" action="/admin/command"><input type="text" name="command" maxlength="32500" placeholder="One command, such as: list" required aria-label="Command"><button>Send</button></form>
 <small>The server's newest lines, updated every few seconds.</small>
 <pre id="log" aria-live="polite">{{range .Log}}{{.}}
 {{else}}No lines yet.{{end}}</pre>
