@@ -45,18 +45,30 @@ type webMap struct {
 	// has none until the game loads each chunk, and BlueMap leaves such a
 	// chunk black.
 	unlit bool
+	// ambient is the light every block gets in the browser, 0 to 1
+	// (BlueMap's ambient-light): a world whose light data says dark, as a
+	// world converted from Bedrock can, shows black at 0. It changes how the
+	// map is shown, not how it is drawn.
+	ambient float64
 }
 
 const maxMapThreads = 8
 
 // readWebMap reads WEB_MAP, WEB_MAP_RADIUS, WEB_MAP_X, WEB_MAP_Z,
-// WEB_MAP_THREADS and WEB_MAP_IGNORE_MISSING_LIGHT. The map is on only for WEB_MAP=true.
+// WEB_MAP_THREADS, WEB_MAP_IGNORE_MISSING_LIGHT and WEB_MAP_AMBIENT_LIGHT. The map is on only for WEB_MAP=true.
 func readWebMap(runtimeDir string) webMap {
 	m := webMap{on: os.Getenv("WEB_MAP") == "true", jar: filepath.Join(runtimeDir, bluemapJar.name)}
 	m.radius = max(mapNumber("WEB_MAP_RADIUS"), 0)
 	m.x, m.z = mapNumber("WEB_MAP_X"), mapNumber("WEB_MAP_Z")
 	m.threads = 1
 	m.unlit = os.Getenv("WEB_MAP_IGNORE_MISSING_LIGHT") == "true"
+	if v := strings.TrimSpace(os.Getenv("WEB_MAP_AMBIENT_LIGHT")); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 && f <= 1 {
+			m.ambient = f
+		} else {
+			log.Printf("WEB_MAP_AMBIENT_LIGHT=%q is not 0 to 1: using 0", v)
+		}
+	}
 	if v := strings.TrimSpace(os.Getenv("WEB_MAP_THREADS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= maxMapThreads {
 			m.threads = n
@@ -165,6 +177,7 @@ func (m webMap) settings() map[string][]string {
 			fmt.Sprintf("start-pos: { x: %d, z: %d }", m.x, m.z),
 			mask,
 			fmt.Sprintf("ignore-missing-light-data: %t", m.unlit),
+			"ambient-light: " + strconv.FormatFloat(m.ambient, 'f', -1, 64),
 		},
 	}
 }
