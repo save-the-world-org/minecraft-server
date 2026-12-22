@@ -27,6 +27,7 @@ type server struct {
 	stats     *stats
 	mapDrawn  *mapProgress
 	welcomes  *welcomes
+	showcase  *studio // the showcase site's jobs, done by the factory
 
 	command     func() *exec.Cmd // the Paper process to start; a test puts its own here
 	restores    chan string      // a snapshot's name, for the supervisor to restore
@@ -55,6 +56,7 @@ func newServer(st *status, every time.Duration, keep int) *server {
 		stats:     newStats(filepath.Join(st.DataDir, "stats.json")),
 		mapDrawn:  newMapProgress(),
 		welcomes:  newWelcomes(filepath.Join(st.DataDir, "welcome.json")),
+		showcase:  newStudio(filepath.Join(st.DataDir, "showcase.json"), "build", "publish"),
 		restores:  make(chan string),
 		// Paper saves the world on stop. Kubernetes gives a pod 30 seconds.
 		stopWait:    25 * time.Second,
