@@ -105,7 +105,7 @@ the admin page then lasts only until the next start, and the page says so.
 | `POST /admin/guests` | Set the guest mode. Form field `mode`: `adventure`, `spectator` or `off`. |
 | `POST /admin/players/builder` | Let a guest build while a guest mode is on. Form field `name`. |
 | `POST /admin/players/unbuilder` | Make a builder a guest again. Form field `name`. |
-| `POST /admin/command` | Send one console command. Form field `command`, at most 256 characters. |
+| `POST /admin/command` | Send one console command. Form field `command`, at most 32,500 characters, as in Minecraft. |
 | `GET /admin/backups.json` | The snapshots, the schedule, and how the last snapshot and restore went. |
 | `POST /admin/backups/now` | Take a snapshot now. |
 | `GET /admin/backups/<name>` | Download a snapshot. |

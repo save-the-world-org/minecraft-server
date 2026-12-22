@@ -511,3 +511,19 @@ func TestAdminBackups(t *testing.T) {
 		t.Errorf("restore answered %d %s", w.Code, w.Body.String())
 	}
 }
+
+// A chest with its items is one setblock tens of thousands of characters long.
+func TestTheConsoleTakesAChestFullOfItems(t *testing.T) {
+	a, sent := testAdmin(t, testToken)
+	item := `{Slot:0b,id:"minecraft:netherite_sword",count:1,components:{"minecraft:enchantments":{"minecraft:sharpness":5}}},`
+	line := "setblock 0 70 0 minecraft:chest{Items:[" + strings.Repeat(item, 270) + "]}"
+	if len(line) < 30000 || len(line) > maxCommand {
+		t.Fatalf("the test command is %d characters", len(line))
+	}
+	if w := call(a, "POST", "/admin/command", url.Values{"command": {line}}, "Bearer", "Accept: application/json"); w.Code != http.StatusOK {
+		t.Fatalf("answered %d %s", w.Code, w.Body.String())
+	}
+	if sent.String() != line+"\n" {
+		t.Fatalf("Paper was sent %d characters", sent.Len())
+	}
+}
