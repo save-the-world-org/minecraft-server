@@ -248,6 +248,32 @@ are downloaded from GeyserMC, checked against a SHA-256 in `bedrock.go` and put 
 - **Consoles have no box for a server address.** A PlayStation, Xbox or Switch reaches a server like this
   only through a DNS workaround such as BedrockConnect.
 
+## Showcase site
+
+The admin page's **Showcase site** section builds a website about the world, to share with friends and to
+keep for good, even once the server is gone: the map, every territory with its story and pictures, the
+whole flight through the world at any speed, and a highlight reel. It is asked for here and built the way
+the map is drawn, as a job whose progress the page shows, but by a worker outside this process: the
+showcase factory, [save-the-world-org/world-showcase](https://github.com/save-the-world-org/world-showcase).
+The factory runs where the world's film and ffmpeg are (the film is recorded with the Minecraft client, and
+encoding it would take the CPU the game needs here), and later wherever a cloud worker runs it.
+
+Press **Build the site** to queue a build, and **Publish** to put the newest finished build live. Jobs are kept
+in `showcase.json` on the volume, the newest 20. The worker signs in with `Authorization: Bearer <token>`:
+
+| Route | Who | What |
+|---|---|---|
+| `GET /admin/showcase.json` | page, worker | The jobs, newest first, with `current` (the job in hand), `published` (the newest site's address) and `worker.seen` |
+| `POST /admin/showcase/build` | person | Queue a build. 409 while one is waiting or running |
+| `POST /admin/showcase/publish` | person | Queue a publish. 409 while one waits or runs, or before any build has finished |
+| `POST /admin/showcase/next` | worker | Claim the oldest queued job: 200 with the job, now `running`, or 204 when there is none |
+| `POST /admin/showcase/status` | worker | `{"job", "state": "running" \| "done" \| "failed", "step", "detail", "percent", "steps", "result": {"url", "pr"}}`, up to 64 KiB. A status for no known job is recorded as a build run by hand |
+| `GET /admin/showcase/map.tar` | worker | BlueMap's drawn map as a tar (entries under `web/`), streamed: the site keeps it as its static 3D map |
+| `GET /admin/showcase/pins.json` | worker | The map's pins as stored: the named places and signs |
+
+A job running with no word from the worker for two hours is marked failed. The page says whether a worker
+has been here in the last ten minutes.
+
 ## What does not exist yet
 
 - **Backups are not copied off the volume by themselves.** Download a snapshot to keep a copy elsewhere.
@@ -257,6 +283,11 @@ are downloaded from GeyserMC, checked against a SHA-256 in `bedrock.go` and put 
 - **The map cannot be asked to render again from the admin page's buttons.** The console there takes
   BlueMap's own commands, such as `bluemap update world`.
 - **It is tested with a headless client, and not yet with the official Minecraft client.**
+
+## Roadmap
+
+- **Scenarios:** spend AI tokens to create scenarios in your world: builds, quests and events, from the admin.
+  They will sit in the admin beside the showcase site, as jobs of their own.
 
 ## Run it here
 

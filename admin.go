@@ -77,6 +77,13 @@ func newAdmin(s *server, token string) *admin {
 	m.HandleFunc("POST /admin/upload/{id}/done", a.signedIn(a.partsDone))
 	m.HandleFunc("POST /admin/map/pins", a.signedIn(a.pinsAt))
 	m.HandleFunc("POST /admin/welcome", a.signedIn(a.welcomeAt))
+	m.HandleFunc("GET /admin/showcase.json", a.signedIn(a.showcaseJSON))
+	m.HandleFunc("POST /admin/showcase/build", a.signedIn(a.showcaseAsk("build")))
+	m.HandleFunc("POST /admin/showcase/publish", a.signedIn(a.showcaseAsk("publish")))
+	m.HandleFunc("POST /admin/showcase/next", a.signedIn(a.showcaseNext))
+	m.HandleFunc("POST /admin/showcase/status", a.signedIn(a.showcaseStatus))
+	m.HandleFunc("GET /admin/showcase/map.tar", a.signedIn(a.showcaseMap))
+	m.HandleFunc("GET /admin/showcase/pins.json", a.signedIn(a.showcasePins))
 	return a
 }
 
@@ -292,6 +299,8 @@ func sectionFor(path string) string {
 		return "#console"
 	case strings.HasPrefix(path, "/admin/backups"):
 		return "#backups"
+	case strings.HasPrefix(path, "/admin/showcase"):
+		return "#showcase"
 	}
 	return ""
 }
@@ -791,6 +800,7 @@ type adminView struct {
 	Refresh  bool
 	Played   []playerRow
 	Welcomes []welcome
+	Showcase studioView
 	Said     string // what the last change did, for a few seconds
 }
 
@@ -809,7 +819,7 @@ func (a *admin) page(w http.ResponseWriter, r *http.Request) {
 	p := a.players()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	adminPage.Execute(w, adminView{players: p, Welcomes: a.s.welcomes.list(), Detail: p.detail, Running: p.Phase == "running",
-		Backups: a.backupList(), Refresh: r.URL.Query().Get("after") != "", Played: a.s.stats.players(), Said: said(r)})
+		Backups: a.backupList(), Refresh: r.URL.Query().Get("after") != "", Played: a.s.stats.players(), Said: said(r), Showcase: a.s.showcase.view()})
 }
 
 var adminFuncs = template.FuncMap{
@@ -911,7 +921,11 @@ if(online){var n=p.online||[];online.textContent=n.length?n.join(', '):'nobody';
 var mb=document.getElementById('map');if(mb){var m=p.map;mb.hidden=!m;if(m){var bar=document.getElementById('map-bar');bar.hidden=!m.drawing;bar.value=m.percent;
 document.getElementById('map-text').textContent=m.drawing?'Drawing: '+m.percent.toFixed(1)+'%'+(m.remaining?', about '+m.remaining+' left':'')+'.':'Up to date: it redraws what changes a little after the world is saved.';
 document.getElementById('map-detail').textContent=m.threads+' drawing thread'+(m.threads==1?'':'s')+(m.region?' · now on region '+m.region+', a 512-block square':'');}}}).catch(function(){});}
-setInterval(poll,5000);
+var sc=document.getElementById('sc-now');
+function pollShowcase(){if(document.hidden||!sc)return;fetch('/admin/showcase.json',{headers:{Accept:'application/json'},credentials:'same-origin'}).then(function(r){return r.ok?r.json():null}).then(function(v){if(!v)return;var c=v.current;sc.hidden=!c;if(!c)return;
+document.getElementById('sc-kind').textContent=c.kind=='publish'?'Publishing':'Building';document.getElementById('sc-step').textContent=c.state=='queued'?'waiting for the factory':(c.step||'starting');
+document.getElementById('sc-detail').textContent=c.detail||'';document.getElementById('sc-bar').value=c.percent||0;}).catch(function(){});}
+setInterval(function(){poll();pollShowcase();},5000);
 var up=document.querySelector('form[data-parts]');
 if(up&&window.fetch&&window.crypto&&crypto.getRandomValues)up.addEventListener('submit',function(e){
 var file=up.querySelector('input[type=file]').files[0],b=up.querySelector('button');if(!file)return;
@@ -933,7 +947,7 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 <title>Minecraft server admin</title>` + adminStyle + `</head><body><main>
 <header class="brand"><img src="/goat.svg" alt="Darkshift" width="30" height="31"><span>Control room · admin</span></header>
 <h1>Minecraft server admin</h1>
-<nav><a href="/">Control room</a><a href="#players">Players</a><a href="#guests">Guests</a><a href="#console">Console</a><a href="#backups">Backups</a><a href="#restore">How to restore</a></nav>
+<nav><a href="/">Control room</a><a href="#players">Players</a><a href="#guests">Guests</a><a href="#console">Console</a><a href="#backups">Backups</a><a href="#restore">How to restore</a><a href="#showcase">Showcase site</a></nav>
 {{if .Said}}<p class="done" role="status">{{.Said}}</p>{{end}}
 <div class="summary"><span><span class="phase {{.Phase}}">{{.Phase}}</span> {{.Detail}}</span>
 <span>Online now: <b id="online">{{range $i, $n := .Online}}{{if $i}}, {{end}}{{$n}}{{else}}nobody{{end}}</b></span>
@@ -1036,6 +1050,22 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 <li>Press <b>Restore</b> beside it.</li>
 </ol>
 <p><small>A Bedrock world, from a console or a phone, has to be converted to a Java world first.</small></p>
+
+<h2 id="showcase">Showcase site</h2>
+<p>A website about this world to share with friends and keep for good, even once the server is gone: the map, every territory with its story and pictures, the whole flight through the world at any speed, and a highlight reel. The showcase factory builds it from the world, its map and the film of it.</p>
+{{with .Showcase}}
+<p id="sc-worker"><small>{{if .Connected}}The factory is connected: it picks up a job within a minute.{{else if .Worker.Seen.IsZero}}No factory has connected yet. A job waits here until one does.{{else}}The factory was last here <time datetime="{{iso .Worker.Seen}}" data-ago>{{utc .Worker.Seen}}</time>. A job waits here until it comes back.{{end}}</small></p>
+{{if .Published}}<p>The site: <a id="sc-site" href="{{.Published}}">{{.Published}}</a></p>{{end}}
+<div id="sc-now" class="cost"{{if not .Current}} hidden{{end}}><p><b id="sc-kind">{{with .Current}}{{if eq .Kind "publish"}}Publishing{{else}}Building{{end}}{{end}}</b> · <span id="sc-step">{{with .Current}}{{if eq .State "queued"}}waiting for the factory{{else}}{{.Step}}{{end}}{{end}}</span></p>
+<p><small id="sc-detail">{{with .Current}}{{.Detail}}{{end}}</small></p>
+<progress id="sc-bar" max="100" value="{{with .Current}}{{.Percent}}{{end}}"></progress></div>
+<form class="row" method="post" action="/admin/showcase/build" data-busy="Asking…"><button{{if .Current}} disabled{{end}}>Build the site</button></form>
+<form class="row" method="post" action="/admin/showcase/publish" data-busy="Asking…" onsubmit="return confirm('Publish the newest build? Everyone with the address sees it.')"><button>Publish</button></form>
+<p><small>Build makes the site from the world as it is now, with any new film. Publish puts the newest build live.</small></p>
+<div class="scroll"><table><tr><th>Asked</th><th>Job</th><th>State</th><th></th></tr>
+{{range .Jobs}}<tr><td><time datetime="{{iso .Asked}}" data-ago>{{utc .Asked}}</time></td><td>{{if eq .Kind "publish"}}Publish{{else}}Build{{end}}<span class="sub">{{.ID}}</span></td><td>{{.State}}{{if and (eq .State "running") .Step}} · {{.Step}}{{end}}{{if eq .State "failed"}}<span class="sub">{{.Detail}}</span>{{end}}</td><td class="act">{{with .Result}}{{with .URL}}<a href="{{.}}">Site</a>{{end}}{{with .PR}}<a href="{{.}}">Change</a>{{end}}{{end}}</td></tr>
+{{else}}<tr><td colspan="4"><small>Nothing yet.</small></td></tr>{{end}}</table></div>
+{{end}}
 </main>` + adminScript + `</body></html>
 `))
 
