@@ -82,6 +82,15 @@ func TestWebMapDrawsChunksWithoutLightWhenAsked(t *testing.T) {
 	}
 }
 
+func TestWebMapLightsEveryBlockAsAsked(t *testing.T) {
+	for v, want := range map[string]string{"": "0", "1": "1", "0.75": "0.75", "2": "0", "dark": "0"} {
+		t.Setenv("WEB_MAP_AMBIENT_LIGHT", v)
+		if line := "ambient-light: " + want; !slices.Contains(readWebMap("/data/runtime").settings()["maps/world.conf"], line) {
+			t.Errorf("WEB_MAP_AMBIENT_LIGHT=%q: no %q", v, line)
+		}
+	}
+}
+
 func TestWebMapRendersWithTheThreadsAskedFor(t *testing.T) {
 	for v, want := range map[string]int{"": 1, "3": 3, " 8 ": 8, "0": 1, "9": 1, "many": 1} {
 		t.Setenv("WEB_MAP_THREADS", v)
@@ -160,7 +169,7 @@ func TestWebMapOnPutsThePluginAndItsSettingsInPlace(t *testing.T) {
 		"core.conf":       "accept-download: false\nmetrics: false\n" + ownedMark + "\naccept-download: true\nrender-thread-count: 1\n",
 		"webserver.conf":  ownedMark + "\nenabled: true\nip: \"127.0.0.1\"\nport: 8100\n",
 		"plugin.conf":     ownedMark + "\nlive-player-markers: false\n",
-		"maps/world.conf": ownedMark + "\nworld: \"world\"\ndimension: \"minecraft:overworld\"\nname: \"World\"\nstart-pos: { x: 0, z: 0 }\nrender-mask: []\nignore-missing-light-data: false\n",
+		"maps/world.conf": ownedMark + "\nworld: \"world\"\ndimension: \"minecraft:overworld\"\nname: \"World\"\nstart-pos: { x: 0, z: 0 }\nrender-mask: []\nignore-missing-light-data: false\nambient-light: 0\n",
 	}
 	for name, content := range want {
 		if got := read(t, serverDir, "plugins/BlueMap/"+name); got != content {
@@ -180,7 +189,7 @@ func TestWebMapOnPutsThePluginAndItsSettingsInPlace(t *testing.T) {
 		t.Fatalf("a wrong jar in plugins/ was left: %q", got)
 	}
 	world := "sky-color: \"#000000\"\n" + ownedMark + "\nworld: \"world\"\ndimension: \"minecraft:overworld\"\nname: \"World\"\nstart-pos: { x: 1000, z: -2000 }\n" +
-		"render-mask: [{ min-x: 744, max-x: 1256, min-z: -2256, max-z: -1744 }]\nignore-missing-light-data: false\n"
+		"render-mask: [{ min-x: 744, max-x: 1256, min-z: -2256, max-z: -1744 }]\nignore-missing-light-data: false\nambient-light: 0\n"
 	if got := read(t, serverDir, "plugins/BlueMap/maps/world.conf"); got != world {
 		t.Errorf("world.conf:\n%s\nwant:\n%s", got, world)
 	}
