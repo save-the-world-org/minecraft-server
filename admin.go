@@ -73,6 +73,8 @@ func newAdmin(s *server, token string) *admin {
 	m.HandleFunc("POST /admin/backups/tidy", a.signedIn(a.tidy))
 	m.HandleFunc("POST /admin/upload/{id}", a.signedIn(a.part))
 	m.HandleFunc("POST /admin/upload/{id}/done", a.signedIn(a.partsDone))
+	m.HandleFunc("POST /admin/map/pins", a.signedIn(a.pinsAt))
+	m.HandleFunc("POST /admin/welcome", a.signedIn(a.welcomeAt))
 	return a
 }
 
@@ -781,12 +783,13 @@ func (a *admin) restore(w http.ResponseWriter, r *http.Request) {
 // adminView is what the admin page shows.
 type adminView struct {
 	players
-	Detail  string
-	Running bool
-	Backups backupList
-	Refresh bool
-	Played  []playerRow
-	Said    string // what the last change did, for a few seconds
+	Detail   string
+	Running  bool
+	Backups  backupList
+	Refresh  bool
+	Played   []playerRow
+	Welcomes []welcome
+	Said     string // what the last change did, for a few seconds
 }
 
 func (a *admin) page(w http.ResponseWriter, r *http.Request) {
@@ -803,7 +806,7 @@ func (a *admin) page(w http.ResponseWriter, r *http.Request) {
 	}
 	p := a.players()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	adminPage.Execute(w, adminView{players: p, Detail: p.detail, Running: p.Phase == "running",
+	adminPage.Execute(w, adminView{players: p, Welcomes: a.s.welcomes.list(), Detail: p.detail, Running: p.Phase == "running",
 		Backups: a.backupList(), Refresh: r.URL.Query().Get("after") != "", Played: a.s.stats.players(), Said: said(r)})
 }
 
@@ -950,6 +953,11 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 {{if .Bedrock}}<select name="edition" aria-label="Edition"><option value="java">Java</option><option value="bedrock">Bedrock</option></select>{{end}}<button>Allow</button></form>
 {{if .Bedrock}}<p><small>Bedrock players (phones, tablets, consoles, Windows) are allowed by their Xbox gamertag. Ask them to try joining once first: the server can only allow a gamertag it has seen. They show here with a dot before the name.</small></p>{{end}}
 {{if not .AllowOff}}<form class="row" method="post" action="/admin/allow-list" onsubmit="return confirm('Let anyone with the address join?')"><input type="hidden" name="on" value="false"><button class="danger">Turn the allow list off</button></form>{{end}}
+
+<h3>Welcome</h3>
+<p><small>A big title, fireworks and a cheer in chat, the next time this player joins. Once.</small></p>
+<table>{{range .Welcomes}}<tr><td>{{.Name}} · “{{.Message}}”{{if .Done.IsZero}}<span class="pill">waiting</span>{{else}} <small>shown <time datetime="{{iso .Done}}" data-ago>{{utc .Done}}</time></small>{{end}}</td><td class="act"><form method="post" action="/admin/welcome"><input type="hidden" name="name" value="{{.Name}}"><input type="hidden" name="drop" value="true"><button>Remove</button></form></td></tr>{{end}}</table>
+<form class="row" method="post" action="/admin/welcome"><input type="text" name="name" maxlength="16" placeholder="Minecraft name" required aria-label="Player name"><input type="text" name="message" maxlength="60" placeholder="Welcome back" aria-label="Message"><button>Welcome them</button></form>
 
 <h2 id="operators">Operators</h2>
 <p><small>Operators can use every command in the game and are never put in a guest mode.</small></p>

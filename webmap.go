@@ -123,7 +123,17 @@ func (m webMap) apply(serverDir string) error {
 			return err
 		}
 	}
+	return m.writeSettings(serverDir)
+}
+
+// writeSettings writes the lines this process owns in BlueMap's files, the
+// map's pins among them.
+func (m webMap) writeSettings(serverDir string) error {
+	conf := filepath.Join(serverDir, "plugins", "BlueMap")
 	for name, lines := range m.settings() {
+		if sets := loadPins(serverDir); name == "maps/world.conf" && len(sets) > 0 {
+			lines = append(lines, markerSets(sets)...)
+		}
 		if err := writeOwned(filepath.Join(conf, filepath.FromSlash(name)), lines); err != nil {
 			return err
 		}

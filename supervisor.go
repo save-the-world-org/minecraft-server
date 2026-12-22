@@ -26,11 +26,13 @@ type server struct {
 	guests    *guests
 	stats     *stats
 	mapDrawn  *mapProgress
+	welcomes  *welcomes
 
-	command  func() *exec.Cmd // the Paper process to start; a test puts its own here
-	restores chan string      // a snapshot's name, for the supervisor to restore
-	stopWait time.Duration    // how long Paper gets to stop before it is killed
-	saveWait time.Duration    // how long Paper gets to say the world is saved
+	command     func() *exec.Cmd // the Paper process to start; a test puts its own here
+	restores    chan string      // a snapshot's name, for the supervisor to restore
+	stopWait    time.Duration    // how long Paper gets to stop before it is killed
+	saveWait    time.Duration    // how long Paper gets to say the world is saved
+	welcomeWait time.Duration    // from a join to its welcome
 
 	// A Paper that exits by itself is started again: at most maxStarts
 	// starts within startWindow, the first after restartWait and each
@@ -52,10 +54,12 @@ func newServer(st *status, every time.Duration, keep int) *server {
 		guests:    newGuests(filepath.Join(st.DataDir, "guests.json")),
 		stats:     newStats(filepath.Join(st.DataDir, "stats.json")),
 		mapDrawn:  newMapProgress(),
+		welcomes:  newWelcomes(filepath.Join(st.DataDir, "welcome.json")),
 		restores:  make(chan string),
 		// Paper saves the world on stop. Kubernetes gives a pod 30 seconds.
-		stopWait: 25 * time.Second,
-		saveWait: 60 * time.Second,
+		stopWait:    25 * time.Second,
+		saveWait:    60 * time.Second,
+		welcomeWait: 3 * time.Second,
 
 		maxStarts:   5,
 		startWindow: 10 * time.Minute,
@@ -281,6 +285,10 @@ func (s *server) start() (*child, error) {
 			// scheduled snapshot is needed.
 			if cameOrWent.MatchString(line) {
 				s.backups.markPlayed()
+			}
+			// A player with a welcome waiting gets it.
+			if v := s.welcomes.saw(line, time.Now()); v != nil {
+				go s.show(v)
 			}
 			// A guest who joins is put in the mode the admin page set.
 			for _, c := range s.guests.saw(line, listedNames(filepath.Join(s.serverDir, "ops.json"))) {

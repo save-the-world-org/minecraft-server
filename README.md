@@ -74,6 +74,8 @@ After five wrong tokens in a row, from anyone, no token is taken for a minute.
 
 - **Allowed players and operators.** Type a Minecraft name and press the button. The server looks the name
   up with Mojang, so a name nobody holds is refused. Its answer shows in the log lines on the page.
+- **Welcome.** A player's name and a message of up to 60 characters: the next time they join, the message
+  goes across their screen in a big title, fireworks go off around them, and everyone sees it in chat. Once.
 - **Guests.** What a player who is not an operator may do: look but not touch (adventure), watch only
   (spectator), or off, which leaves the game's own mode. It is set when a player joins and at once for
   everyone online, and it is kept on the volume. A builder is a guest who may build anyway. The allow list
@@ -187,6 +189,24 @@ SHA-256 in `webmap.go` and puts in `plugins/`. The status page links to the map,
 - **How far it is.** While the map is on and the game runs, the server asks BlueMap every 30 seconds, and the
   admin page shows the answer: a bar while it draws, the time BlueMap says is left, the threads and the region
   (a 512-block square) it is on. `/admin/players.json` has it as `map`.
+
+**Pins.** Points on the map a viewer can click, in sets they can turn on and off, such as a world's signs or the
+places its players built. Send them to the admin API as a JSON list of sets:
+
+```sh
+curl -H "Authorization: Bearer <token>" -H "Accept: application/json" --data-binary @pins.json \
+  https://<address>/admin/map/pins
+```
+
+```json
+[{"id": "places", "label": "Places", "far": 100000,
+  "pins": [{"label": "The castle", "detail": "Built in 2024", "x": 100, "y": 80, "z": -200}]}]
+```
+
+`id` is lower case letters, digits and dashes; `hidden` starts a set turned off; `far` is how far away, in blocks,
+its pins are still shown. Up to 10 sets and 5,000 pins in all. They are kept in
+`plugins/BlueMap/minecraft-server-pins.json`, so a snapshot carries them with its world, and show after the next
+start or the console command `bluemap reload light`.
 
 **What it costs.** Measured on an Apple Silicon Mac on 2026-12-15, with the 2,150 MB heap a 3 GiB
 environment gets, one render thread, `WEB_MAP_RADIUS=256` and a town of 431,572 blocks built at the centre:
