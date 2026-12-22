@@ -40,17 +40,23 @@ type webMap struct {
 	// server has little CPU, and the game's main thread comes first. More
 	// draws a large world sooner, on an environment given a CPU for each.
 	threads int
+	// unlit draws chunks that have no light data as if in full daylight
+	// (BlueMap's ignore-missing-light-data). A world converted from Bedrock
+	// has none until the game loads each chunk, and BlueMap leaves such a
+	// chunk black.
+	unlit bool
 }
 
 const maxMapThreads = 8
 
-// readWebMap reads WEB_MAP, WEB_MAP_RADIUS, WEB_MAP_X, WEB_MAP_Z and
-// WEB_MAP_THREADS. The map is on only for WEB_MAP=true.
+// readWebMap reads WEB_MAP, WEB_MAP_RADIUS, WEB_MAP_X, WEB_MAP_Z,
+// WEB_MAP_THREADS and WEB_MAP_IGNORE_MISSING_LIGHT. The map is on only for WEB_MAP=true.
 func readWebMap(runtimeDir string) webMap {
 	m := webMap{on: os.Getenv("WEB_MAP") == "true", jar: filepath.Join(runtimeDir, bluemapJar.name)}
 	m.radius = max(mapNumber("WEB_MAP_RADIUS"), 0)
 	m.x, m.z = mapNumber("WEB_MAP_X"), mapNumber("WEB_MAP_Z")
 	m.threads = 1
+	m.unlit = os.Getenv("WEB_MAP_IGNORE_MISSING_LIGHT") == "true"
 	if v := strings.TrimSpace(os.Getenv("WEB_MAP_THREADS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= maxMapThreads {
 			m.threads = n
@@ -148,6 +154,7 @@ func (m webMap) settings() map[string][]string {
 			`name: "World"`,
 			fmt.Sprintf("start-pos: { x: %d, z: %d }", m.x, m.z),
 			mask,
+			fmt.Sprintf("ignore-missing-light-data: %t", m.unlit),
 		},
 	}
 }
