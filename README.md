@@ -263,6 +263,7 @@ secure will not keep it. The bearer header works everywhere.
 | `WEB_MAP` | `false` | `true` turns on the 3D map at `/map/`. It accepts BlueMap's download of Minecraft's client file from Mojang, under Minecraft's EULA. See [Web map](#web-map). |
 | `WEB_MAP_RADIUS` | `0` | How many blocks from the centre the map renders, in each direction. `0` is no limit. |
 | `WEB_MAP_X`, `WEB_MAP_Z` | `0`, `0` | The centre of the rendered square, and where the map opens. |
+| `WEB_MAP_IGNORE_MISSING_LIGHT` | `false` | `true` draws chunks that have no light data as if in full daylight. A world converted from Bedrock (by Chunker) has none until the game loads each chunk, and BlueMap leaves such chunks black. Redraw after changing it: `bluemap force-update world`. |
 | `WEB_MAP_THREADS` | `1` | How many threads draw the map at once, 1 to 8. Give the environment a CPU for each, plus one for the game, and set it back to 1 once a large world is drawn. |
 | `ALLOW_PLAYERS` | not set | Minecraft names, separated by commas: the server's allow list is brought to exactly these on every start. Not set, the allow list is left as it is, which is what the admin page needs. Set and empty, nobody is allowed. |
 | `OP_PLAYERS` | none | Minecraft names made operators on every start. Nobody is removed. |
