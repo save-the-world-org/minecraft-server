@@ -235,7 +235,40 @@ func dataDir(dir string) string {
 // start. The query protocol answers on UDP 25565 unless Bedrock players use
 // that port.
 func ownProps(query bool) []string {
-	return []string{"server-ip=", "server-port=25565", fmt.Sprintf("enable-query=%t", query), "query.port=25565"}
+	own := []string{"server-ip=", "server-port=25565", fmt.Sprintf("enable-query=%t", query), "query.port=25565"}
+	if name := worldName(); name != "" {
+		own = append(own, "motd="+name)
+	}
+	return own
+}
+
+// worldName is WORLD_NAME, the world's name: an instance setting of a stack
+// (one install's own, never the code's). Set, it is the server's message of
+// the day on every start, which the game's server list and the control room
+// show. Not set, the motd stays as a person or the server left it. Minecraft
+// reads server.properties as Latin-1 with escapes, so anything past ASCII is
+// written as \uXXXX, and a line break is never let in.
+func worldName() string {
+	name := strings.Join(strings.Fields(os.Getenv("WORLD_NAME")), " ")
+	if r := []rune(name); len(r) > 59 {
+		name = string(r[:59])
+	}
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r < 0x20 || r == 0x7f:
+		case r > 0x7e:
+			if r > 0xffff {
+				continue
+			}
+			fmt.Fprintf(&b, `\u%04x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // writeProps makes server.properties listen on every address of the pod, port
@@ -250,7 +283,10 @@ func writeProps(path string, query bool) error {
 	own := ownProps(query)
 	old, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return os.WriteFile(path, []byte(strings.Join(own, "\n")+"\nmotd=A Minecraft server on Infrared\n"), 0o644)
+		if !slices.ContainsFunc(own, func(p string) bool { return strings.HasPrefix(p, "motd=") }) {
+			own = append(own, "motd=A Minecraft server on Infrared")
+		}
+		return os.WriteFile(path, []byte(strings.Join(own, "\n")+"\n"), 0o644)
 	}
 	if err != nil {
 		return err

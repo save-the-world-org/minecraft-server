@@ -211,3 +211,30 @@ func TestDataDirIsAbsolute(t *testing.T) {
 		t.Fatalf("the folder was not made here: %v", err)
 	}
 }
+
+func TestWorldNameIsTheMotd(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.properties")
+	t.Setenv("WORLD_NAME", "  Crème   Island\nlevel-seed=1  ")
+	if err := writeProps(path, true); err != nil {
+		t.Fatal(err)
+	}
+	got := read(t, filepath.Dir(path), "server.properties")
+	if strings.Count(got, "motd=") != 1 || strings.Contains(got, "\nlevel-seed") || !strings.Contains(got, `motd=Cr\u00e8me Island level-seed=1`+"\n") {
+		t.Fatalf("WORLD_NAME should be the one motd, escaped, on one line:\n%s", got)
+	}
+	if title := motd(path); title != "Crème Island level-seed=1" {
+		t.Errorf("the control room's title is %q", title)
+	}
+	// A person's own motd is replaced while WORLD_NAME is set, and kept once it is not.
+	os.WriteFile(path, []byte("motd=Theirs\ndifficulty=hard\n"), 0o644)
+	writeProps(path, true)
+	if got := read(t, filepath.Dir(path), "server.properties"); strings.Contains(got, "Theirs") || !strings.Contains(got, "difficulty=hard") {
+		t.Errorf("with WORLD_NAME set:\n%s", got)
+	}
+	t.Setenv("WORLD_NAME", "")
+	os.WriteFile(path, []byte("motd=Theirs\n"), 0o644)
+	writeProps(path, true)
+	if title := motd(path); title != "Theirs" {
+		t.Errorf("without WORLD_NAME the motd is a person's: %q", title)
+	}
+}
