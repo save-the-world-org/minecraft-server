@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -68,6 +69,9 @@ var viewFuncs = template.FuncMap{
 // A colour or format code in a message of the day: §a, or its escape.
 var motdCodes = regexp.MustCompile(`(?i)(§|\\u00a7).`)
 
+// A character written as an escape, as WORLD_NAME writes anything past ASCII.
+var motdEscapes = regexp.MustCompile(`\\u[0-9a-fA-F]{4}`)
+
 // motd is the server's message of the day, from server.properties, as the
 // control room's title. A server with none is "A Minecraft server".
 func motd(path string) string {
@@ -75,6 +79,11 @@ func motd(path string) string {
 	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r", ""), "\n") {
 		if v, ok := strings.CutPrefix(line, "motd="); ok {
 			v = strings.ReplaceAll(motdCodes.ReplaceAllString(v, ""), `\n`, " ")
+			v = motdEscapes.ReplaceAllStringFunc(v, func(e string) string {
+				n, _ := strconv.ParseUint(e[2:], 16, 32)
+				return string(rune(n))
+			})
+			v = strings.ReplaceAll(v, `\\`, `\`)
 			if v = strings.TrimSpace(v); v != "" {
 				return v
 			}
@@ -104,4 +113,16 @@ func funnelURL() string {
 	default:
 		return "https://darkshift.io/book/"
 	}
+}
+
+// siteSetupURL is SHOWCASE_SETUP_URL: where a world with no showcase site yet
+// gets one, an https:// address. The stack hub that installed this server
+// sets it to the install's page, which makes the site's repo and Product in
+// the person's own org with their own Infrared sign-in: this server holds no
+// Infrared credential. Anything else, or nothing, shows no link.
+func siteSetupURL() string {
+	if v := strings.TrimSpace(os.Getenv("SHOWCASE_SETUP_URL")); strings.HasPrefix(v, "https://") {
+		return v
+	}
+	return ""
 }

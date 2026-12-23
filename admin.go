@@ -794,14 +794,15 @@ func (a *admin) restore(w http.ResponseWriter, r *http.Request) {
 // adminView is what the admin page shows.
 type adminView struct {
 	players
-	Detail   string
-	Running  bool
-	Backups  backupList
-	Refresh  bool
-	Played   []playerRow
-	Welcomes []welcome
-	Showcase studioView
-	Said     string // what the last change did, for a few seconds
+	Detail    string
+	Running   bool
+	Backups   backupList
+	Refresh   bool
+	Played    []playerRow
+	Welcomes  []welcome
+	Showcase  studioView
+	SiteSetup string // where this world gets a showcase site of its own, when it has none
+	Said      string // what the last change did, for a few seconds
 }
 
 func (a *admin) page(w http.ResponseWriter, r *http.Request) {
@@ -819,7 +820,7 @@ func (a *admin) page(w http.ResponseWriter, r *http.Request) {
 	p := a.players()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	adminPage.Execute(w, adminView{players: p, Welcomes: a.s.welcomes.list(), Detail: p.detail, Running: p.Phase == "running",
-		Backups: a.backupList(), Refresh: r.URL.Query().Get("after") != "", Played: a.s.stats.players(), Said: said(r), Showcase: a.s.showcase.view()})
+		Backups: a.backupList(), Refresh: r.URL.Query().Get("after") != "", Played: a.s.stats.players(), Said: said(r), Showcase: a.s.showcase.view(), SiteSetup: siteSetupURL()})
 }
 
 var adminFuncs = template.FuncMap{
@@ -1055,7 +1056,7 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 <p>A website about this world to share with friends and keep for good, even once the server is gone: the map, every territory with its story and pictures, the whole flight through the world at any speed, and a highlight reel. The showcase factory builds it from the world, its map and the film of it.</p>
 {{with .Showcase}}
 <p id="sc-worker"><small>{{if .Connected}}The factory is connected: it picks up a job within a minute.{{else if .Worker.Seen.IsZero}}No factory has connected yet. A job waits here until one does.{{else}}The factory was last here <time datetime="{{iso .Worker.Seen}}" data-ago>{{utc .Worker.Seen}}</time>. A job waits here until it comes back.{{end}}</small></p>
-{{if .Published}}<p>The site: <a id="sc-site" href="{{.Published}}">{{.Published}}</a></p>{{end}}
+{{if .Published}}<p>The site: <a id="sc-site" href="{{.Published}}">{{.Published}}</a></p>{{else if $.SiteSetup}}<p id="sc-setup">This world has no site of its own yet. <a href="{{$.SiteSetup}}">Give it one</a>: the stack hub makes the site's repository and its Product in your org, signed in as you. Then press Build the site.</p>{{end}}
 <div id="sc-now" class="cost"{{if not .Current}} hidden{{end}}><p><b id="sc-kind">{{with .Current}}{{if eq .Kind "publish"}}Publishing{{else}}Building{{end}}{{end}}</b> · <span id="sc-step">{{with .Current}}{{if eq .State "queued"}}waiting for the factory{{else}}{{.Step}}{{end}}{{end}}</span></p>
 <p><small id="sc-detail">{{with .Current}}{{.Detail}}{{end}}</small></p>
 <progress id="sc-bar" max="100" value="{{with .Current}}{{.Percent}}{{end}}"></progress></div>

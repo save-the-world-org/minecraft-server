@@ -38,6 +38,21 @@ address.
   The map's plugin is pinned the same way.
 - **A clean stop.** On SIGTERM it tells Paper to stop, which saves the world, and waits up to 25 seconds.
 
+## Install it as a stack
+
+[worldkeep](https://github.com/save-the-world-org/worldkeep) installs this server into an Infrared org you
+can already use, with your own Infrared credentials: its repository (a copy of this one at a tagged
+release), its Product and zone, its variables and its admin token. Its manifest,
+[`stacks/world/stack.yaml`](https://github.com/save-the-world-org/worldkeep/blob/main/stacks/world/stack.yaml),
+lists every Product, zone, value and secret an install makes. Later, the same hub makes the world's showcase
+site on demand (`SHOWCASE_SETUP_URL`).
+
+This repository holds code alone. Everything that belongs to one world is an instance setting, kept in its
+Product's zone and never here: its name (`WORLD_NAME`), its admin token (`ADMIN_TOKEN`, secret), where its
+backups go (the zone's volume copies, and `BACKUP_EVERY` and `BACKUP_KEEP`), its addresses (the zone's
+address and `GAME_ADDRESS`) and its players (the allow list on the admin page, or `ALLOW_PLAYERS` and
+`OP_PLAYERS`).
+
 ## Run it on Infrared
 
 1. Make a Product from this repo.
@@ -323,6 +338,8 @@ secure will not keep it. The bearer header works everywhere.
 | `BEDROCK` | `false` | `true` lets Bedrock players join, through Geyser and Floodgate, on UDP 25565, and turns the query protocol off. See [Bedrock players](#bedrock-players). |
 | `GAME_ADDRESS` | none | The address players type into the game, such as the zone port's address. The control room shows it with a copy button. Not set, it says to ask for it. |
 | `FUNNEL_URL` | Darkshift's booking page | Where the control room's "Run your own world" leads, an `https://` address. `off` takes the link away. |
+| `WORLD_NAME` | none | The world's name, up to 59 characters: the server's message of the day on every start, which the game's server list and the control room show. Not set, the message of the day stays as it is. |
+| `SHOWCASE_SETUP_URL` | none | An `https://` address where a world with no showcase site gets one: the admin's Showcase section links to it until a site is published. The stack hub sets it to the install's page. |
 | `MEMORY_LIMIT` | none | The container's memory limit in bytes. The Java heap is 70 percent of it, or 1024 MB when it is not set. |
 
 ## Not affiliated

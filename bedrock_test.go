@@ -85,7 +85,7 @@ func TestQueryIsOffWhileBedrockIsOn(t *testing.T) {
 }
 
 func TestBedrockNamesAreNames(t *testing.T) {
-	if !playerName.MatchString(".guerilla_1") || playerName.MatchString("..x") || playerName.MatchString(".a b") {
+	if !playerName.MatchString(".Steve_1") || playerName.MatchString("..x") || playerName.MatchString(".a b") {
 		t.Error("a Floodgate name with its dot")
 	}
 	g := newGuests(filepath.Join(t.TempDir(), "g.json"))

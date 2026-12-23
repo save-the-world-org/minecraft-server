@@ -82,9 +82,9 @@ func TestShowcaseBuildIsQueuedClaimedReportedAndPublished(t *testing.T) {
 	if !v.Connected || v.Current == nil || v.Current.Step != "media" || v.Current.Percent != 40 {
 		t.Fatalf("progress: %+v", v.Current)
 	}
-	postStatus(a, `{"job":"`+job.ID+`","state":"done","step":"publish","percent":100,"result":{"url":"https://lilys.world/"}}`)
+	postStatus(a, `{"job":"`+job.ID+`","state":"done","step":"publish","percent":100,"result":{"url":"https://my-world.example.org/"}}`)
 	v = showcaseView(t, a)
-	if v.Current != nil || v.Published != "https://lilys.world/" || v.Jobs[0].State != "done" {
+	if v.Current != nil || v.Published != "https://my-world.example.org/" || v.Jobs[0].State != "done" {
 		t.Fatalf("done: %+v", v)
 	}
 	// Now publishing is allowed, and the page shows the section and the site.
@@ -92,7 +92,7 @@ func TestShowcaseBuildIsQueuedClaimedReportedAndPublished(t *testing.T) {
 		t.Fatalf("publish: %d %s", w.Code, w.Body)
 	}
 	page := call(a, "GET", "/admin", nil, "Bearer")
-	for _, want := range []string{`id="showcase"`, "Showcase site", "https://lilys.world/", "Build the site", "Publish"} {
+	for _, want := range []string{`id="showcase"`, "Showcase site", "https://my-world.example.org/", "Build the site", "Publish"} {
 		if !strings.Contains(page.Body.String(), want) {
 			t.Errorf("page lacks %q", want)
 		}
@@ -191,5 +191,31 @@ func TestShowcasePinsAreTheStoredFile(t *testing.T) {
 	w := call(a, "GET", "/admin/showcase/pins.json", nil, "Bearer")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"places"`) {
 		t.Fatalf("pins: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestShowcaseSetupLinkUntilASiteIsPublished(t *testing.T) {
+	t.Setenv("SHOWCASE_SETUP_URL", "https://hub.example.org/installs/acme/my-world#site")
+	a, _ := testAdmin(t, testToken)
+	page := call(a, "GET", "/admin", nil, "Bearer").Body.String()
+	if !strings.Contains(page, `id="sc-setup"`) || !strings.Contains(page, "https://hub.example.org/installs/acme/my-world#site") {
+		t.Fatal("a world with no site should link to where it gets one")
+	}
+	job, err := a.s.showcase.ask("build")
+	if err != nil {
+		t.Fatal(err)
+	}
+	postStatus(a, `{"job":"`+job.ID+`","state":"done","step":"publish","percent":100,"result":{"url":"https://my-world.example.org/"}}`)
+	if page := call(a, "GET", "/admin", nil, "Bearer").Body.String(); strings.Contains(page, `id="sc-setup"`) {
+		t.Error("a world with a site should not offer another")
+	}
+}
+
+func TestShowcaseSetupLinkIsHTTPSOnly(t *testing.T) {
+	for _, v := range []string{"", "http://hub.example.org/", "javascript:alert(1)"} {
+		t.Setenv("SHOWCASE_SETUP_URL", v)
+		if got := siteSetupURL(); got != "" {
+			t.Errorf("%q gave %q", v, got)
+		}
 	}
 }
