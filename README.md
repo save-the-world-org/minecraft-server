@@ -122,11 +122,16 @@ the admin page then lasts only until the next start, and the page says so.
 | `POST /admin/players/unbuilder` | Make a builder a guest again. Form field `name`. |
 | `POST /admin/command` | Send one console command. Form field `command`, at most 32,500 characters, as in Minecraft. |
 | `GET /admin/backups.json` | The snapshots, the schedule, and how the last snapshot and restore went. |
-| `POST /admin/backups/now` | Take a snapshot now. |
+| `POST /admin/backups/now` | Take a snapshot now. Optional form fields `name`, a name for it, and `pin=on`. |
 | `GET /admin/backups/<name>` | Download a snapshot. |
+| `POST /admin/backups/<name>/name` | Name a snapshot. Form field `name`; empty takes the name away. |
+| `POST /admin/backups/<name>/pin` | Pin a snapshot, so the schedule never deletes it. |
+| `POST /admin/backups/<name>/unpin` | Unpin a snapshot. |
 | `POST /admin/backups` | Upload a snapshot. The body is the `.tar.gz` file, at most 2 GiB. |
 | `POST /admin/backups/<name>/delete` | Delete a snapshot. |
 | `POST /admin/backups/<name>/restore` | Restore a snapshot. |
+
+`<name>` is a snapshot's file name or the name you gave it, such as `Christmas%202026`.
 
 A POST answers JSON when the request has `Accept: application/json`, and otherwise sends the browser back to
 the page.
@@ -150,7 +155,14 @@ curl -H "Authorization: Bearer <token>" -o world.tar.gz \
 - **The schedule.** While the server runs, a snapshot is taken every `BACKUP_EVERY`, 6 hours unless you set
   it. `BACKUP_EVERY=off` turns the schedule off. A new server takes its first snapshot soon after it starts.
 - **How many are kept.** After each snapshot the oldest are deleted, so that `BACKUP_KEEP` stay, 4 unless you
-  set it.
+  set it. Pinned snapshots are not counted and never deleted.
+- **Pin and name.** Press **Pin** beside a snapshot to keep it until you unpin it; it cannot be deleted while
+  it is pinned. Give a snapshot a name, such as `Christmas 2026`, to find it again: a name belongs to one
+  snapshot (compared without regard to case), is up to 60 characters without a slash, and can stand for the
+  file name in every address above. **Back up now** takes a name and a pin too. A download of a named snapshot
+  is saved as the name and the stamp, such as `christmas-2026-20261224T120000Z.tar.gz`. Names and pins are kept
+  in `backup-settings.json` on the volume, beside the schedule. Each pinned snapshot stays in every one of
+  Infrared's copies of the volume, so it costs storage until you unpin it.
 - **Free space.** A snapshot is skipped when the volume has less free space than twice the newest snapshot's
   size, or less than 200 MB when there is no snapshot yet. The status page and the admin page say so.
 - **While the server runs.** The server is told to write the whole world to disk and to pause saving. The

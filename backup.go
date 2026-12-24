@@ -22,6 +22,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -48,9 +50,20 @@ var notArchived = []string{"logs", "cache", "libraries", "versions", "bluemap"}
 func carried(top string) bool { return !slices.Contains(notArchived, top) }
 
 type snapshotInfo struct {
-	Name string    `json:"name"`
-	Time time.Time `json:"time"`
-	Size int64     `json:"size"`
+	Name   string    `json:"name"`
+	Time   time.Time `json:"time"`
+	Size   int64     `json:"size"`
+	Label  string    `json:"label,omitempty"`  // the name a person gave it
+	Pinned bool      `json:"pinned,omitempty"` // never deleted by the schedule
+}
+
+// mark is what a person said about one snapshot on the admin page: a name of
+// its own, which no other snapshot has, and whether it is pinned. A pinned
+// snapshot is never deleted by the schedule, does not count toward how many
+// are kept, and cannot be deleted until it is unpinned.
+type mark struct {
+	Label  string `json:"label,omitempty"`
+	Pinned bool   `json:"pinned,omitempty"`
 }
 
 // backups keeps snapshots of the server directory beside it on the volume.
@@ -76,6 +89,7 @@ type backups struct {
 	// restored is each uploaded snapshot restored, and when: once a scheduled
 	// snapshot is newer, the upload is only needed to go back to that moment.
 	restored map[string]time.Time
+	marks    map[string]mark // by snapshot file name
 }
 
 func newBackups(dataDir string, every time.Duration, keep int) *backups {
@@ -89,6 +103,7 @@ func newBackups(dataDir string, every time.Duration, keep int) *backups {
 		now:       time.Now,
 		free:      freeBytes,
 		restored:  map[string]time.Time{},
+		marks:     map[string]mark{},
 	}
 	b.load()
 	return b
@@ -105,6 +120,7 @@ type keptSettings struct {
 	Every    *string              `json:"every,omitempty"` // set on the page: a Go duration, "0" for off
 	Keep     *int                 `json:"keep,omitempty"`
 	Restored map[string]time.Time `json:"restored,omitempty"`
+	Marks    map[string]mark      `json:"marks,omitempty"`
 }
 
 func (b *backups) load() {
@@ -126,11 +142,16 @@ func (b *backups) load() {
 			b.restored[name] = at
 		}
 	}
+	for name, m := range k.Marks {
+		if snapshotName.MatchString(name) && (m.Pinned || m.Label != "") {
+			b.marks[name] = m
+		}
+	}
 }
 
 // save writes the settings; the caller holds b.state.
 func (b *backups) save() error {
-	k := keptSettings{Restored: b.restored}
+	k := keptSettings{Restored: b.restored, Marks: b.marks}
 	if b.set {
 		every := b.every.String()
 		k.Every, k.Keep = &every, &b.keep
@@ -212,7 +233,7 @@ func (b *backups) covered() []snapshotInfo {
 	var out []snapshotInfo
 	for _, s := range all {
 		at, ok := b.restored[s.Name]
-		if !ok {
+		if !ok || s.Pinned {
 			continue
 		}
 		if slices.ContainsFunc(all, func(o snapshotInfo) bool {
@@ -245,6 +266,7 @@ func (b *backups) tidy() (int, int64, error) {
 			delete(b.restored, name)
 		}
 	}
+	b.dropMarksOfGone()
 	err := b.save()
 	b.state.Unlock()
 	return n, bytes, err
@@ -312,6 +334,12 @@ func (b *backups) list() []snapshotInfo {
 		out = append(out, snapshotInfo{Name: e.Name(), Time: at, Size: info.Size()})
 	}
 	slices.SortFunc(out, func(a, c snapshotInfo) int { return strings.Compare(a.Name, c.Name) })
+	b.state.Lock()
+	for i := range out {
+		m := b.marks[out[i].Name]
+		out[i].Label, out[i].Pinned = m.Label, m.Pinned
+	}
+	b.state.Unlock()
 	return out
 }
 
@@ -419,18 +447,202 @@ func (b *backups) prune(spare ...string) {
 		}
 	}
 	over := len(all) - keep
+	for _, s := range all {
+		if s.Pinned {
+			over-- // a pinned snapshot is kept besides the newest keep
+		}
+	}
+	gone := false
 	for _, old := range all {
 		if over <= 0 {
 			break
 		}
-		if slices.Contains(spare, old.Name) {
+		if old.Pinned || slices.Contains(spare, old.Name) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(b.dir, old.Name)); err != nil {
 			log.Printf("backups: %v", err)
 		}
+		gone = true
 		over--
 	}
+	if gone {
+		b.state.Lock()
+		if b.dropMarksOfGone() {
+			if err := b.save(); err != nil {
+				log.Printf("backups: %v", err)
+			}
+		}
+		b.state.Unlock()
+	}
+}
+
+// dropMarksOfGone forgets the marks of snapshots that are no longer there,
+// and says whether there were any. The caller holds b.state.
+func (b *backups) dropMarksOfGone() bool {
+	dropped := false
+	for name := range b.marks {
+		if _, err := os.Lstat(filepath.Join(b.dir, name)); err != nil {
+			delete(b.marks, name)
+			dropped = true
+		}
+	}
+	return dropped
+}
+
+// The rules for a snapshot's name. A name stands for its snapshot in the
+// admin page's addresses, so it cannot hold a slash, and cannot look like a
+// snapshot's file name.
+const maxLabel = 60
+
+var (
+	errLabel  = errors.New("a snapshot's name is up to 60 letters, numbers, spaces and punctuation, on one line, without a slash")
+	errPinned = errors.New("this snapshot is pinned: unpin it before deleting it")
+)
+
+// errLabelTaken is a name another snapshot already has.
+type errLabelTaken struct{ label, other string }
+
+func (e *errLabelTaken) Error() string {
+	return fmt.Sprintf("%s already has the name %q: a name belongs to one snapshot", e.other, e.label)
+}
+
+// cleanLabel is label with its spaces made single, or errLabel. An empty name
+// is allowed, and takes a name away.
+func cleanLabel(label string) (string, error) {
+	label = strings.Join(strings.Fields(label), " ")
+	if utf8.RuneCountInString(label) > maxLabel || snapshotName.MatchString(label) {
+		return "", errLabel
+	}
+	for _, r := range label {
+		if !unicode.IsPrint(r) || r == '/' || r == '\\' {
+			return "", errLabel
+		}
+	}
+	return label, nil
+}
+
+// owner is the snapshot that has label, other than except: "" when none
+// does. Names are compared without regard to case. The caller holds b.state.
+func (b *backups) owner(label, except string) string {
+	for name, m := range b.marks {
+		if name != except && m.Label != "" && strings.EqualFold(m.Label, label) {
+			if _, err := os.Lstat(filepath.Join(b.dir, name)); err == nil {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// checkLabel cleans label and says whether a new snapshot may have it.
+func (b *backups) checkLabel(label string) (string, error) {
+	label, err := cleanLabel(label)
+	if err != nil || label == "" {
+		return label, err
+	}
+	b.state.Lock()
+	defer b.state.Unlock()
+	if other := b.owner(label, ""); other != "" {
+		return "", &errLabelTaken{label, other}
+	}
+	return label, nil
+}
+
+// find is the file name of the snapshot that ref names: its file name, or
+// the name a person gave it.
+func (b *backups) find(ref string) (string, bool) {
+	if snapshotName.MatchString(ref) {
+		_, ok := b.path(ref)
+		return ref, ok
+	}
+	label, err := cleanLabel(ref)
+	if err != nil || label == "" {
+		return "", false
+	}
+	b.state.Lock()
+	name := b.owner(label, "")
+	b.state.Unlock()
+	return name, name != ""
+}
+
+// setMark names the snapshot called name and pins or unpins it: label nil
+// keeps its name, pinned nil keeps whether it is pinned.
+func (b *backups) setMark(name string, label *string, pinned *bool) error {
+	if _, ok := b.path(name); !ok {
+		return os.ErrNotExist
+	}
+	var clean string
+	if label != nil {
+		var err error
+		if clean, err = cleanLabel(*label); err != nil {
+			return err
+		}
+	}
+	b.state.Lock()
+	defer b.state.Unlock()
+	m := b.marks[name]
+	if label != nil {
+		if other := b.owner(clean, name); clean != "" && other != "" {
+			return &errLabelTaken{clean, other}
+		}
+		m.Label = clean
+	}
+	if pinned != nil {
+		m.Pinned = *pinned
+	}
+	if m == (mark{}) {
+		delete(b.marks, name)
+	} else {
+		b.marks[name] = m
+	}
+	return b.save()
+}
+
+// remove deletes the snapshot called name, unless it is pinned.
+func (b *backups) remove(name string) error {
+	p, ok := b.path(name)
+	if !ok {
+		return os.ErrNotExist
+	}
+	if !b.mu.TryLock() { // not the one a restore is reading
+		return errBusy
+	}
+	defer b.mu.Unlock()
+	b.state.Lock()
+	defer b.state.Unlock()
+	if b.marks[name].Pinned {
+		return errPinned
+	}
+	if err := os.Remove(p); err != nil {
+		return err
+	}
+	if _, ok := b.marks[name]; ok {
+		delete(b.marks, name)
+		return b.save()
+	}
+	return nil
+}
+
+// downloadName is the file name a download of the snapshot called name is
+// saved as: its own name in a form a file name takes, then the stamp.
+func downloadName(name, label string) string {
+	var slug strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(label) {
+		if r < utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
+			slug.WriteRune(r)
+			dash = false
+		} else if !dash && slug.Len() > 0 {
+			slug.WriteByte('-')
+			dash = true
+		}
+	}
+	s := strings.TrimSuffix(slug.String(), "-")
+	if s == "" {
+		return name
+	}
+	return s + "-" + name
 }
 
 // clean removes what a stopped snapshot or upload left half-written.
