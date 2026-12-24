@@ -71,6 +71,9 @@ func newAdmin(s *server, token string) *admin {
 	m.HandleFunc("GET /admin/backups/{name}", a.signedIn(a.download))
 	m.HandleFunc("POST /admin/backups/{name}/delete", a.signedIn(a.remove))
 	m.HandleFunc("POST /admin/backups/{name}/restore", a.signedIn(a.restore))
+	m.HandleFunc("POST /admin/backups/{name}/name", a.signedIn(a.nameSnapshot))
+	m.HandleFunc("POST /admin/backups/{name}/pin", a.signedIn(a.pin(true)))
+	m.HandleFunc("POST /admin/backups/{name}/unpin", a.signedIn(a.pin(false)))
 	m.HandleFunc("POST /admin/backups/settings", a.signedIn(a.backupSettings))
 	m.HandleFunc("POST /admin/backups/tidy", a.signedIn(a.tidy))
 	m.HandleFunc("POST /admin/upload/{id}", a.signedIn(a.part))
@@ -555,6 +558,7 @@ type backupList struct {
 	Snapshots []snapshotInfo `json:"snapshots"` // newest first
 	Set       bool           `json:"setOnPage"` // the schedule was chosen on this page
 	Covered   []snapshotInfo `json:"covered,omitempty"`
+	Pinned    int            `json:"pinned"` // how many are pinned, kept besides the newest Keep
 	DiskUsed  int64          `json:"diskUsedBytes"`
 	Copies    copyCost       `json:"infraredCopies"`
 }
@@ -590,6 +594,11 @@ func (a *admin) backupList() backupList {
 		out.Every = every.String()
 	}
 	slices.Reverse(out.Snapshots)
+	for _, s := range out.Snapshots {
+		if s.Pinned {
+			out.Pinned++
+		}
+	}
 	out.Covered = b.covered()
 	out.DiskUsed = a.s.stats.view().DiskUsed
 	out.Copies = costOfCopies(out.DiskUsed)
@@ -644,7 +653,9 @@ func (a *admin) problem(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		a.answer(w, r, http.StatusNotFound, "There is no such snapshot.")
-	case errors.Is(err, errBackupSettings):
+	case errors.Is(err, errPinned):
+		a.answer(w, r, http.StatusConflict, sentence(err.Error()))
+	case errors.Is(err, errBackupSettings), errors.Is(err, errLabel), errors.As(err, new(*errLabelTaken)):
 		a.answer(w, r, http.StatusBadRequest, sentence(err.Error()))
 	case errors.Is(err, errBusy), errors.As(err, &phase):
 		a.answer(w, r, http.StatusConflict, sentence(err.Error()))
@@ -659,20 +670,89 @@ func (a *admin) problem(w http.ResponseWriter, r *http.Request, err error) {
 
 // backupNow starts a snapshot and answers at once: how it went is in the
 // note on the page and in /admin/backups.json.
+// The form may give it a name (name) and pin it (pin=on).
 func (a *admin) backupNow(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	b := a.s.backups
+	label, err := b.checkLabel(r.FormValue("name"))
+	if err != nil {
+		a.problem(w, r, err)
+		return
+	}
+	pin := r.FormValue("pin") != ""
 	take, err := a.s.snapshotStart()
 	if err != nil {
 		a.problem(w, r, err)
 		return
 	}
-	go take()
-	a.answer(w, r, http.StatusAccepted, "A snapshot is being taken. See /admin/backups.json.")
+	go func() {
+		name, err := take()
+		if err != nil || (label == "" && !pin) {
+			return
+		}
+		if err := b.setMark(name, &label, &pin); err != nil {
+			b.setNote("snapshot %s taken, but not named or pinned: %v", name, err)
+		}
+	}()
+	msg := "A snapshot is being taken."
+	switch {
+	case label != "" && pin:
+		msg = fmt.Sprintf("A snapshot called %q is being taken, and will be pinned.", label)
+	case label != "":
+		msg = fmt.Sprintf("A snapshot called %q is being taken.", label)
+	case pin:
+		msg = "A snapshot is being taken, and will be pinned."
+	}
+	a.answer(w, r, http.StatusAccepted, msg+" See /admin/backups.json.")
+}
+
+// nameSnapshot gives a snapshot a name of its own, from the form's name: one
+// no other snapshot has. An empty name takes its name away.
+func (a *admin) nameSnapshot(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	b := a.s.backups
+	name, ok := b.find(r.PathValue("name"))
+	if !ok {
+		a.problem(w, r, os.ErrNotExist)
+		return
+	}
+	label := r.FormValue("name")
+	if err := b.setMark(name, &label, nil); err != nil {
+		a.problem(w, r, err)
+		return
+	}
+	if label, _ = cleanLabel(label); label == "" {
+		a.answer(w, r, http.StatusOK, "Its name is taken away.", name)
+		return
+	}
+	a.answer(w, r, http.StatusOK, fmt.Sprintf("Named %q.", label), name)
+}
+
+// pin pins a snapshot, or unpins it.
+func (a *admin) pin(on bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		b := a.s.backups
+		name, ok := b.find(r.PathValue("name"))
+		if !ok {
+			a.problem(w, r, os.ErrNotExist)
+			return
+		}
+		if err := b.setMark(name, nil, &on); err != nil {
+			a.problem(w, r, err)
+			return
+		}
+		if on {
+			a.answer(w, r, http.StatusOK, "Pinned: the schedule will not delete it.", name)
+			return
+		}
+		a.answer(w, r, http.StatusOK, "Unpinned: it counts toward how many are kept again.", name)
+	}
 }
 
 func (a *admin) download(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	p, ok := a.s.backups.path(name)
-	if !ok {
+	name, ok := a.s.backups.find(r.PathValue("name"))
+	p, found := a.s.backups.path(name)
+	if !ok || !found {
 		a.problem(w, r, os.ErrNotExist)
 		return
 	}
@@ -688,23 +768,24 @@ func (a *admin) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	label := ""
+	for _, s := range a.s.backups.list() {
+		if s.Name == name {
+			label = s.Label
+		}
+	}
+	w.Header().Set("Content-Disposition", `attachment; filename="`+downloadName(name, label)+`"`)
 	http.ServeContent(w, r, "", info.ModTime(), f)
 }
 
 func (a *admin) remove(w http.ResponseWriter, r *http.Request) {
 	b := a.s.backups
-	p, ok := b.path(r.PathValue("name"))
+	name, ok := b.find(r.PathValue("name"))
 	if !ok {
 		a.problem(w, r, os.ErrNotExist)
 		return
 	}
-	if !b.mu.TryLock() { // not the one a restore is reading
-		a.problem(w, r, errBusy)
-		return
-	}
-	defer b.mu.Unlock()
-	if err := os.Remove(p); err != nil {
+	if err := b.remove(name); err != nil {
 		a.problem(w, r, err)
 		return
 	}
@@ -1006,23 +1087,25 @@ var adminPage = template.Must(template.New("admin").Funcs(adminFuncs).Parse(`<!d
 
 <h2 id="backups">Backups</h2>
 {{with .Backups}}
-<p>{{if .Schedule}}A snapshot is taken every {{every .Every}} while the server runs, unless nobody has played since the last one.{{else}}No snapshots are taken on a schedule.{{end}} The newest {{.Keep}} are kept.</p>
+<p>{{if .Schedule}}A snapshot is taken every {{every .Every}} while the server runs, unless nobody has played since the last one.{{else}}No snapshots are taken on a schedule.{{end}} The newest {{.Keep}} are kept{{if .Pinned}}, and the {{.Pinned}} you pinned besides{{end}}. Pin a snapshot to keep it until you unpin it, and name it to find it again.</p>
 <form class="row" method="post" action="/admin/backups/settings" data-busy="Saving…"><label>Take one <select name="every" aria-label="How often">
 <option value="6h0m0s"{{if eq .Every "6h0m0s"}} selected{{end}}>every 6 hours</option><option value="12h0m0s"{{if eq .Every "12h0m0s"}} selected{{end}}>every 12 hours</option><option value="24h0m0s"{{if eq .Every "24h0m0s"}} selected{{end}}>once a day</option><option value="off"{{if not .Schedule}} selected{{end}}>never, only by hand</option></select></label>
 <label>and keep <select name="keep" aria-label="How many to keep">{{range $n := seq 1 10}}<option{{if eq $n $.Backups.Keep}} selected{{end}}>{{$n}}</option>{{end}}</select></label><button>Save</button></form>
 {{if not .Set}}<p><small>These come from BACKUP_EVERY and BACKUP_KEEP until you save here; after that this page decides.</small></p>{{end}}
 <div class="cost"><p><b>What backups cost.</b> This server's disk holds {{gb .DiskUsed}}: the world and the snapshots below. Infrared also copies the whole disk every 6 hours and keeps 7 days of copies, {{.Copies.Count}} in all, so each snapshot here is stored again in every copy. At Infrared's proposed price of $0.10 a GB a month that is up to about <b>{{dollars .Copies.Dollars}} a month</b> ($5 at least; not charged yet).</p>
-<p><small>To keep it low: keep fewer snapshots here, delete uploads once they are covered, and keep your own copies off the server. Snapshots are skipped while nobody plays, so an idle world costs the least.</small></p></div>
+<p><small>Pinned snapshots stay until you unpin them, so each is in every one of Infrared's copies too. To keep it low: keep fewer snapshots here, delete uploads once they are covered, and keep your own copies off the server. Snapshots are skipped while nobody plays, so an idle world costs the least.</small></p></div>
 {{if .Busy}}<p class="note">Now: {{.Busy}}.</p>{{end}}
 {{if .Note}}<p class="note">{{.Note}}</p>{{end}}
 {{if .Restore}}<p class="note">{{.Restore}}</p>{{end}}
 <div class="scroll"><table><tr><th>Taken</th><th class="hide">Size</th><th></th></tr>
-{{range $i, $s := .Snapshots}}<tr><td><time datetime="{{iso .Time}}" data-ago>{{utc .Time}}</time>{{if eq $i 0}}<span class="pill">newest</span>{{end}}<span class="sub">{{kind .Name}} · {{.Name}}</span></td><td class="hide">{{size .Size}}</td><td class="act">
+{{range $i, $s := .Snapshots}}<tr><td>{{with .Label}}<b>{{.}}</b> · {{end}}<time datetime="{{iso .Time}}" data-ago>{{utc .Time}}</time>{{if eq $i 0}}<span class="pill">newest</span>{{end}}{{if .Pinned}}<span class="pill">pinned</span>{{end}}<span class="sub">{{kind .Name}} · {{.Name}}</span>
+<form class="row" method="post" action="/admin/backups/{{.Name}}/name"><input type="text" name="name" value="{{.Label}}" maxlength="60" placeholder="Give it a name" aria-label="Name for {{.Name}}"><button>{{if .Label}}Rename{{else}}Name{{end}}</button></form></td><td class="hide">{{size .Size}}</td><td class="act">
 <a href="/admin/backups/{{.Name}}" download>Download</a>
+{{if .Pinned}}<form method="post" action="/admin/backups/{{.Name}}/unpin"><button>Unpin</button></form>{{else}}<form method="post" action="/admin/backups/{{.Name}}/pin"><button>Pin</button></form>{{end}}
 <form method="post" action="/admin/backups/{{.Name}}/restore" data-busy="Restoring…" onsubmit="return confirm('Put the world back to this snapshot?\n\nThe server stops, everyone playing is dropped, and it starts again in about a minute. The world as it is now is saved first, so this can be undone.')"><button>Restore</button></form>
-<form method="post" action="/admin/backups/{{.Name}}/delete" onsubmit="return confirm('Delete this snapshot for good?')"><button class="danger">Delete</button></form>
+{{if not .Pinned}}<form method="post" action="/admin/backups/{{.Name}}/delete" onsubmit="return confirm('Delete this snapshot for good?')"><button class="danger">Delete</button></form>{{end}}
 </td></tr>{{else}}<tr><td><small>None yet.</small></td></tr>{{end}}</table></div>
-<form class="row" method="post" action="/admin/backups/now" data-busy="Starting…"><button>Back up now</button></form>
+<form class="row" method="post" action="/admin/backups/now" data-busy="Starting…"><input type="text" name="name" maxlength="60" placeholder="Name it (optional)" aria-label="Name for the new snapshot"><label><input type="checkbox" name="pin"> Pin it</label><button>Back up now</button></form>
 {{with .Covered}}<p class="note">{{len .}} uploaded snapshot{{if gt (len .) 1}}s are{{else}} is{{end}} already in a newer snapshot: {{range $i, $s := .}}{{if $i}}, {{end}}{{$s.Name}} ({{size $s.Size}}){{end}}. You only need {{if gt (len .) 1}}them{{else}}it{{end}} to go back to the moment {{if gt (len .) 1}}they were{{else}}it was{{end}} restored.</p>
 <form class="row" method="post" action="/admin/backups/tidy" data-busy="Deleting…" onsubmit="return confirm('Delete the uploads a newer snapshot already holds?')"><button class="danger">Delete covered uploads</button></form>{{end}}
 <p><small><b>Keep your own copy.</b> Download the newest snapshot now and then and put it somewhere you trust, such as Google Drive or a USB drive. A copy you hold costs nothing here, and survives anything that happens to this server.</small></p>

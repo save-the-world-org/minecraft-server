@@ -438,8 +438,9 @@ func (s *server) schedule(ctx context.Context) {
 
 // requestRestore hands a snapshot's name to the supervisor, which restores
 // it. It returns once the supervisor has taken it, not when it is done.
-func (s *server) requestRestore(name string) error {
-	if _, ok := s.backups.path(name); !ok {
+func (s *server) requestRestore(ref string) error {
+	name, ok := s.backups.find(ref)
+	if !ok {
 		return os.ErrNotExist
 	}
 	if phase, _ := s.st.get(); phase != "running" && phase != "failed" && phase != "restarting" {
