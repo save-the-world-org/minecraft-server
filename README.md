@@ -19,6 +19,7 @@ address.
   console, the backups and how to restore. A change
   there needs no restart, so nobody playing is dropped.
 - **Backups.** Snapshots of the world on a schedule, kept on the volume, with download, upload and restore.
+  Infrared's volume copies keep the whole volume off the cluster as well.
 - **A control room** at `/`, and the same as JSON at `/status.json`: what the server is doing, the address
   to join, players online, ticks a second and tick time, CPU and memory, the world's size, uptime over 24
   hours, 7 and 30 days with a bar for each day, hours played, the newest snapshot and a link to the map. It
@@ -62,7 +63,11 @@ address and `GAME_ADDRESS`) and its players (the allow list on the admin page, o
 4. Set `ADMIN_TOKEN` and mark it secret. Use 16 characters or more that nobody can guess, for example the
    output of `openssl rand -hex 24`.
 5. Turn on the network service for your org.
-6. Claim TCP port 25565 on the environment's zone (`ports:` on the zone). Infrared gives the port an address.
+6. Claim two ports on the environment's zone (**Ports** in its settings, `ports:` on the zone): TCP 25565
+   for the game, with **Send the client's address** (`proxyProtocol: true`) on to match
+   `PROXY_PROTOCOL=true`, and UDP 25565 for the query protocol, which Bedrock players use instead when
+   `BEDROCK=true`. They are two ports on the same number. Infrared gives them an address. See Infrared's
+   [Ports for apps that are not websites](https://docs.infrared.darkshift.io/next/products/network-ports).
 7. Open `/admin` on the environment's HTTPS address and sign in with the token.
 8. Allow your friends by their Minecraft names. On a new world the allow list is on, so only the players
    you allow can join. The admin page warns you when it is off.
@@ -70,6 +75,42 @@ address and `GAME_ADDRESS`) and its players (the allow list on the admin page, o
    install names an org's entry, as the hosted plane does, give them the name Infrared shows above the
    address, such as `net.<your org's label>.<the install's domain>`: it stays the same when the address
    changes, and 25565 is the port the client assumes.
+
+A zone set up this way, as the [world stack](#install-it-as-a-stack) installs it, has these settings in its
+Product's spec (`spec.delivery.zones[]`). The volume's `backup` asks Infrared to copy the volume off the cluster
+every six hours, where the install has volume copies.
+
+```yaml
+- name: world-production
+  environment: release
+  resources:
+    cpu: "1"
+    memory: 3Gi
+  storage:
+    - name: data
+      size: 20Gi
+      mountPath: /data
+      backup:
+        schedule: "0 */6 * * *"
+  ports:
+    - name: minecraft
+      port: 25565
+      protocol: TCP
+      proxyProtocol: true
+    - name: query
+      port: 25565
+      protocol: UDP
+  env:
+    - {name: EULA, value: "true"}
+    - {name: WORLD_NAME, value: "My world"}
+    - {name: WEB_MAP, value: "true"}
+    - {name: BACKUP_EVERY, value: 6h}
+    - {name: BACKUP_KEEP, value: "4"}
+    - {name: PROXY_PROTOCOL, value: "true"}
+    - {name: BEDROCK, value: "true"}
+  secretEnv:
+    - name: ADMIN_TOKEN
+```
 
 Leave `ALLOW_PLAYERS` unset and keep the allow list on the admin page. A name allowed there stays allowed
 across restarts, because Paper keeps the list on the volume.
@@ -122,12 +163,16 @@ the admin page then lasts only until the next start, and the page says so.
 | `POST /admin/players/unbuilder` | Make a builder a guest again. Form field `name`. |
 | `POST /admin/command` | Send one console command. Form field `command`, at most 32,500 characters, as in Minecraft. |
 | `GET /admin/backups.json` | The snapshots, the schedule, and how the last snapshot and restore went. |
+| `POST /admin/backups/settings` | Set the schedule. Form fields `every` (a duration such as `6h`, or `off`) and `keep` (how many snapshots stay). |
+| `POST /admin/backups/tidy` | Delete the uploads a newer snapshot already holds. |
 | `POST /admin/backups/now` | Take a snapshot now. Optional form fields `name`, a name for it, and `pin=on`. |
 | `GET /admin/backups/<name>` | Download a snapshot. |
 | `POST /admin/backups/<name>/name` | Name a snapshot. Form field `name`; empty takes the name away. |
 | `POST /admin/backups/<name>/pin` | Pin a snapshot, so the schedule never deletes it. |
 | `POST /admin/backups/<name>/unpin` | Unpin a snapshot. |
-| `POST /admin/backups` | Upload a snapshot. The body is the `.tar.gz` file, at most 2 GiB. |
+| `POST /admin/backups` | Upload a snapshot in one request. The body is the `.tar.gz` file, at most 2 GiB, but Infrared's edge takes about 100 MB in one request: upload a larger one in parts. |
+| `POST /admin/upload/<id>?offset=<n>` | Add one part of an upload in parts, up to 64 MB. `<id>` is 16 to 64 lower-case hexadecimal characters you choose; `offset` is 0 for the first part, then the size so far, which each answer gives as `size`. |
+| `POST /admin/upload/<id>/done` | Keep an upload in parts as a snapshot, once every part is in. |
 | `POST /admin/backups/<name>/delete` | Delete a snapshot. |
 | `POST /admin/backups/<name>/restore` | Restore a snapshot. |
 
@@ -145,7 +190,13 @@ is rendered again from the world. The map's settings are in `plugins/`, and are 
 they were taken, in UTC, such as `20261211T140500Z.tar.gz`.
 
 **Snapshots live on the same volume as the world.** They protect against a bad edit or griefing. They do not
-protect against losing the volume. To keep a copy elsewhere, download one:
+protect against losing the volume. Two ways keep a copy elsewhere:
+
+- **Infrared's volume copies.** With `backup` on the zone's volume, as in [Run it on Infrared](#run-it-on-infrared),
+  Infrared copies the whole volume, snapshots included, to storage outside the cluster on its schedule. See
+  [Copies of a volume](https://docs.infrared.darkshift.io/next/products/volume-copies). Getting one back is not
+  built in Infrared yet.
+- **Download a snapshot**, to keep on a computer of your own:
 
 ```sh
 curl -H "Authorization: Bearer <token>" -o world.tar.gz \
@@ -172,7 +223,9 @@ curl -H "Authorization: Bearer <token>" -o world.tar.gz \
   the server's folder and the server starts again. The status page shows the phase `restoring` meanwhile. If
   the snapshot cannot be put in place, the earlier contents are put back and the server starts on them.
 - **Upload.** A snapshot you downloaded can be uploaded again, here or to another server. It is kept only if
-  it reads as a snapshot. One with links, devices or paths outside the server's folder is refused.
+  it reads as a snapshot. One with links, devices or paths outside the server's folder is refused. The admin
+  page sends a file in parts of 32 MB, so a snapshot up to 2 GiB gets past the edge's limit on one request;
+  a script does the same with `/admin/upload/<id>`.
 
 To restore on an empty volume: start the server on the new volume, upload a snapshot, and restore it.
 
@@ -303,9 +356,8 @@ has been here in the last ten minutes.
 
 ## What does not exist yet
 
-- **Backups are not copied off the volume by themselves.** Download a snapshot to keep a copy elsewhere.
-- **A large snapshot cannot be uploaded through the HTTPS address.** Infrared's edge takes request bodies up
-  to about 100 MB. Downloads have no such limit.
+- **Infrared's volume copies cannot be downloaded or restored yet.** Download a snapshot here to keep one you
+  can put back.
 - **No play in the browser.**
 - **The map cannot be asked to render again from the admin page's buttons.** The console there takes
   BlueMap's own commands, such as `bluemap update world`.
